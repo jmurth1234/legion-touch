@@ -1,0 +1,62 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Chooses the model that suggests words on the keyboard. Runs without a restart.
+#   legion-touch-prediction            show the choices and ask
+#   legion-touch-prediction auto       pick one that suits this device
+#   legion-touch-prediction large | small | off
+set -euo pipefail
+dir=${LEGION_KEYBOARD_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/legion-keyboard}/model
+hf=https://huggingface.co
+
+# name|file|size in MB|memory in use, MB|sha256|address|description
+models=(
+"large|granite-4.0-350m-base-q8.gguf|378|490|6179b72f88991de701d11346c3598c55a33bc8a38e95e6d8af49f27aac563777|$hf/ibm-granite/granite-4.0-350m-base-GGUF/resolve/b2628819fb4e3ee4a42988e532483124b3366bd2/granite-4.0-350m-base-Q8_0.gguf|Granite 350M: best suggestions (Apache 2.0)"
+"small|smollm2-135m-q8.gguf|145|240|b761d9ccdfce67726e41ca2ef30e9dfbcf6a32ca2aaef47df5c049ec362d04cd|$hf/QuantFactory/SmolLM2-135M-GGUF/resolve/d948db3614be18259a175aafd7689a70f1cb4e2f/SmolLM2-135M.Q8_0.gguf|SmolLM2 135M: nearly as good, half the memory, least work for the processor (Apache 2.0)"
+)
+
+memory=$(( $(awk '/^MemTotal/{print $2}' /proc/meminfo) / 1000000 ))
+threads=$(nproc)
+if (( memory >= 11 && threads >= 8 )); then suited=large
+elif (( memory >= 5 && threads >= 4 )); then suited=small
+else suited=off; fi
+
+now=$(cat "$dir/use" 2>/dev/null || true)
+mark() { [ "$1" = "$suited" ] && printf ' [suits this device]'; [ "$2" = "$now" ] && printf ' [in use]'; echo; }
+
+want=${1:-}
+if [ "$want" = list ]; then # for the settings page: name|file|MB|memory|about|suited|present
+    for m in "${models[@]}"; do
+        IFS='|' read -r name file size ram _ _ about <<<"$m"
+        echo "$name|$file|$size|$ram|$about|$([ "$name" = "$suited" ] && echo 1)|$([ -e "$dir/$file" ] && echo 1)"
+    done
+    exit
+fi
+if [ -z "$want" ]; then
+    echo "This device has $memory GB of memory and $threads processor threads."
+    for m in "${models[@]}"; do
+        IFS='|' read -r name file size ram _ _ about <<<"$m"
+        printf '  %-6s %s, %s MB download, about %s MB of memory' "$name" "$about" "$size" "$ram"; mark "$name" "$file"
+    done
+    printf '  %-6s only dictionary suggestions' off; mark off off
+    read -rp "Which one? [$suited] " want
+fi
+[ "${want:-auto}" = auto ] && want=$suited
+
+choose() { mkdir -p "$dir"; echo "$1" > "$dir/use.new"; mv "$dir/use.new" "$dir/use"; }
+if [ "$want" = off ]; then choose off; echo "Word prediction is off."; exit; fi
+command -v llama-server >/dev/null || { echo "Word prediction needs the llama-cpp package." >&2; exit 1; }
+for m in "${models[@]}"; do
+    IFS='|' read -r name file size _ sum url about <<<"$m"
+    [ "$name" = "$want" ] || continue
+    if [ ! -e "$dir/$file" ]; then
+        mkdir -p "$dir"
+        echo "Downloading $size MB from ${url%%/resolve*}"
+        curl -fL --progress-bar -C - -o "$dir/$file.part" "$url"
+        if ! echo "$sum  $dir/$file.part" | sha256sum -c --quiet; then
+            rm -f "$dir/$file.part"; echo "The download is damaged. Nothing has changed." >&2; exit 1
+        fi
+        mv "$dir/$file.part" "$dir/$file"
+    fi
+    choose "$file"; echo "Using $about."; exit
+done
+echo "Unknown choice: $want" >&2; exit 2
