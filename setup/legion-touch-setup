@@ -1,0 +1,159 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Turns the touch desktop on or off for the user who runs it.
+#   legion-touch-setup          turn it on
+#   legion-touch-setup --undo   put back the settings from before
+# With -y it asks nothing, and downloads the prediction model that suits the device if llama-cpp is installed. Run again, it repeats the window and keyboard settings, and keeps the panels and saved settings.
+set -euo pipefail
+cfg=${XDG_CONFIG_HOME:-$HOME/.config}
+state=${XDG_STATE_HOME:-$HOME/.local/state}/legion-touch
+saved=$state/before
+files=(kwinrc plasmashellrc plasma-org.kde.plasma.desktop-appletsrc)
+keyboard=/usr/share/applications/legion-touch-keyboard.desktop
+layout_script=/usr/share/legion-touch/layout.js
+platform=/usr/share/steamos-manager/devices/legion-go-series.toml
+model=/sys/class/dmi/id/product_name
+yes=; undo=
+for a in "$@"; do case $a in --undo) undo=1 ;; -y) yes=1 ;; *) sed -n '3,6p' "$0"; exit 2 ;; esac; done
+
+bus() { busctl --user call "$@" >/dev/null; }
+kwin() { kwriteconfig6 --file kwinrc "$@"; }
+set_keyboard() {
+    kwin --group Wayland --key InputMethod "$1"
+    # "kwriteconfig6 --notify" can stop before its signal is sent, and then KWin never hears of the change.
+    # The numbers spell "InputMethod".
+    busctl --user emit /kwinrc org.kde.kconfig.notify ConfigChanged 'a{saay}' 1 Wayland 1 11 73 110 112 117 116 77 101 116 104 111 100
+}
+# Also starts a keyboard again that is in use already, as it may have been updated
+use_keyboard() {
+    set_keyboard ""
+    sleep 1.5
+    set_keyboard "$1"
+}
+ask() {
+    [ -n "$yes" ] && return 0
+    read -rp "$1 [Y/n] " answer || return 1 # nobody is there to answer
+    [[ ${answer:-y} == [Yy]* ]]
+}
+reload_kwin() {
+    bus org.kde.KWin /KWin org.kde.KWin reconfigure
+    # KWin only drops or adds edge swipes when these are loaded afresh
+    for e in windowview overview; do
+        bus org.kde.KWin /Effects org.kde.kwin.Effects unloadEffect s $e || true
+        # This would also load one that the user has turned off
+        [ "$(kreadconfig6 --file kwinrc --group Plugins --key ${e}Enabled)" = false ] ||
+            bus org.kde.KWin /Effects org.kde.kwin.Effects loadEffect s $e || true
+    done
+}
+# The bottom edge shows the dock, so Plasma's own actions there give way. The other edges stay as they are.
+clear_bottom_edge() {
+    local group key edges
+    while read -r group key; do
+        edges=,$(kreadconfig6 --file kwinrc --group "$group" --key "$key"),
+        [[ $edges == *,4,* ]] || continue # a list of numbers: 4 is the bottom edge, and 9 is none
+        edges=${edges/,4,/,}
+        edges=${edges#,}
+        edges=${edges%,}
+        kwin --group "$group" --key "$key" "${edges:-9}"
+    done <<< "Effect-windowview TouchBorderActivate
+Effect-windowview TouchBorderActivateAll
+Effect-windowview TouchBorderActivateClass
+Effect-windowview TouchBorderActivateClassCurrentDesktop
+Effect-overview TouchBorderActivate
+Effect-overview GridTouchBorderActivate
+TabBox TouchBorderActivate
+TabBox TouchBorderAlternativeActivate"
+    kwin --group TouchEdges --key Bottom None
+    reload_kwin
+}
+# Plasma's shell writes its settings when it stops, so they can only be changed in between
+shell_off() { trap shell_on EXIT; systemctl --user stop plasma-plasmashell.service; }
+shell_on() { trap - EXIT; systemctl --user start plasma-plasmashell.service; }
+shell_script() { busctl --user call org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s "$1"; }
+wait_for_shell() { # until it has loaded the desktop: panels that load later would stay
+    for _ in {1..60}; do
+        [[ $(shell_script 'print(desktops().length)' 2>/dev/null) == *[1-9]* ]] && return
+        sleep 0.5
+    done
+    echo "Plasma's desktop did not start within 30 seconds. Run legion-touch-setup again." >&2
+    return 1
+}
+
+if [ -n "$undo" ]; then
+    [ -d "$saved" ] || { echo "There is nothing to undo: no saved settings in $saved." >&2; exit 1; }
+    echo "This also takes back other changes to panels and windows since then. The current settings are kept in $state."
+    ask "Put back the panels and window settings from before the touch desktop?" || exit 0
+    systemctl --user disable --now legion-touch-controller.service 2>/dev/null || true
+    aside=$state/undone-$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$aside"
+    shell_off
+    for f in "${files[@]}"; do [ ! -e "$cfg/$f" ] || cp "$cfg/$f" "$aside/"; done
+    set_keyboard ""
+    for f in "${files[@]}"; do
+        # Written in place, as these can be links to files that are kept elsewhere
+        if [ -e "$saved/$f" ]; then cp "$saved/$f" "$cfg/$f"; else rm -f "$cfg/$f"; fi
+    done
+    shell_on
+    reload_kwin
+    old=$(kreadconfig6 --file kwinrc --group Wayland --key InputMethod)
+    [ -z "$old" ] || use_keyboard "$old"
+    mv "$saved" "$aside/before"
+    echo "The settings from before are back, and the touch settings are kept in $aside. Log out and in to finish."
+    exit
+fi
+
+if [ ! -d "$saved" ]; then
+    # It only gets its name when it is complete, or a later --undo would put back half of it
+    rm -rf "$saved.new"
+    mkdir -p "$saved.new"
+    shell_off
+    for f in "${files[@]}"; do [ ! -e "$cfg/$f" ] || cp "$cfg/$f" "$saved.new/"; done
+    shell_on
+    mv "$saved.new" "$saved"
+    echo "Your current settings are saved in $saved."
+fi
+
+echo "Setting up windows and the keyboard..."
+kwin --group Plugins --key legion-windowsEnabled --type bool true
+kwin --group Windows --key OverlayVirtualKeyboardOnWindows --type bool true
+reload_kwin
+use_keyboard "$keyboard"
+
+layout=$cfg/plasma-org.kde.plasma.desktop-appletsrc
+if ! grep -qs '^plugin=local.legion.homebutton$' "$layout"; then # from the top bar, which layout.js adds last
+    if ask "Replace your panels with the touch layout (top bar, dock and app grid)?"; then
+        shell_off
+        aside=$state/replaced-$(date +%Y%m%d-%H%M%S)
+        mkdir -p "$aside"
+        for f in "${files[@]}"; do [ ! -e "$cfg/$f" ] || cp "$cfg/$f" "$aside/"; done
+        echo "The settings from just before this are in $aside."
+        [ ! -e "$layout" ] || sed -i --follow-symlinks -E '/^\[Containments\]\[[0-9]+\]$/,/^$/ s/^plugin=org\.kde\.(plasma\.folder|desktopcontainment)$/plugin=local.legion.home/' "$layout"
+        shell_on
+        wait_for_shell
+        shell_script "$(cat "$layout_script")" >/dev/null
+        clear_bottom_edge
+    fi
+else
+    clear_bottom_edge
+fi
+
+if [ "$(cat "$model" 2>/dev/null)" != 83E1 ]; then
+    echo "The controller is left as it is: switching it only works on the first Legion Go (83E1)."
+elif [ ! -e "$platform" ]; then
+    echo "The controller is left as it is: switching it needs the steamos-manager package."
+elif ! systemctl is-active -q inputplumber.service; then
+    echo "The controller is left as it is: switching it needs InputPlumber. Start that with: sudo systemctl enable --now inputplumber"
+elif [[ " $(id -nG) " != *\ @(wheel|inputplumber)\ * ]]; then
+    echo "The controller is left as it is: InputPlumber only lets the groups wheel and inputplumber switch it. To join, run this, log out and in, and run legion-touch-setup again:"
+    echo "  sudo groupadd -rf inputplumber && sudo usermod -aG inputplumber $(id -un)"
+else
+    systemctl --user enable --now legion-touch-controller.service
+fi
+
+use=${XDG_DATA_HOME:-$HOME/.local/share}/legion-keyboard/model/use
+if ! command -v llama-server >/dev/null; then
+    echo "Suggestions come from the dictionary only: word prediction needs the llama-cpp package."
+elif [ ! -e "$use" ]; then
+    legion-touch-prediction ${yes:+auto} || echo "You can choose a model later in System Settings."
+fi
+echo "Done. Everything about the keyboard is in System Settings, under Keyboard > Touch Keyboard."
