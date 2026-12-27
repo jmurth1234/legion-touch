@@ -1,0 +1,13 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Category": "Accessibility",
+        "Description": "Show or hide the on-screen keyboard",
+        "Icon": "input-keyboard-virtual",
+        "Id": "local.legion.keyboard",
+        "License": "GPL-2.0-or-later",
+        "Name": "On-Screen Keyboard Button",
+        "Version": "0.1"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

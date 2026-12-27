@@ -1,0 +1,2451 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index dc14e73..9b0ff3c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,6 +38,7 @@ option(PLASMA_KEYBOARD_VIBRATION_ENABLED "Whether to enable haptic feedback via
+ find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS
+     Core
+     Gui
++    Network
+     Qml
+     VirtualKeyboard
+     WaylandClient
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8114b89..5d862d7 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -14,6 +14,12 @@ ecm_add_qtwayland_client_protocol(plasma-keyboard PROTOCOL "${Wayland_DATADIR}/w
+ 
+ target_sources(plasma-keyboard PRIVATE
+     main.cpp
++    typing.cpp
++    typing.h
++    predictor.cpp
++    predictor.h
++    physicalkeyboard.cpp
++    physicalkeyboard.h
+     inputpanelintegration.cpp
+     inputpanelintegration.h
+     inputpanelrole.h
+@@ -111,6 +117,7 @@ target_link_libraries(plasma-keyboard
+     Qt::DBus
+     Qt::Gui
+     Qt::GuiPrivate
++    Qt::Network
+     Qt::VirtualKeyboard
+     Qt::WaylandClient
+     Qt::WaylandClientPrivate
+diff --git a/src/inputlisteneritem.cpp b/src/inputlisteneritem.cpp
+index ca6bb6a..c53c01c 100644
+--- a/src/inputlisteneritem.cpp
++++ b/src/inputlisteneritem.cpp
+@@ -10,22 +10,48 @@
+ #include "inputmethod_p.h"
+ #include "logging.h"
+ #include "plasmakeyboardsettings.h"
++#include "predictor.h"
++#include "typing.h"
+ 
+ #include "overlay/longpresstrigger.h"
+ #include "overlay/overlaycontroller.h"
+ #include "overlay/prefixquerytrigger.h"
+ #include "overlay/textexpansiontrigger.h"
+ 
++#include <KConfigGroup>
++#include <KSharedConfig>
++
++#include <QDBusConnection>
++#include <QFile>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDBusVariant>
+ #include <QLoggingCategory>
++#include <QRegularExpression>
++#include <QStandardPaths>
+ #include <QTextFormat>
+ 
+ #include <set>
+ 
++#include <linux/input-event-codes.h>
++
+ #include <QtWaylandClient/private/qwaylandwindow_p.h>
+ #include <qpa/qwindowsysteminterface.h>
+ 
+ Q_GLOBAL_STATIC(InputMethod, s_im)
+ 
++namespace
++{
++const QString KWinService = QStringLiteral("org.kde.KWin");
++const QString KWinPath = QStringLiteral("/VirtualKeyboard");
++const QString KWinInterface = QStringLiteral("org.kde.kwin.VirtualKeyboard");
++constexpr int TypingMs = 1200; // a key this recent means the user is typing
++constexpr int PredictMs = 300; // how long the suggestions wait for a prediction
++constexpr int DismissMs = 1000; // an app that wants the keyboard back this soon after it was hidden wasn't tapped
++constexpr int HoldOpenMs = 600; // how long to wait for a text field to come back
++}
++
+ Q_GLOBAL_STATIC_WITH_ARGS(const std::set<int>,
+                           IGNORED_KEYS,
+                           {
+@@ -50,6 +76,48 @@ InputListenerItem::InputListenerItem()
+     : m_input(&(*s_im))
+     , m_overlayController(new OverlayController(&m_input, this))
+ {
++    m_holdTimer.setSingleShot(true);
++    m_holdTimer.setInterval(HoldOpenMs);
++    connect(&m_holdTimer, &QTimer::timeout, this, &InputListenerItem::fieldGone);
++    QDBusConnection::sessionBus().connect(KWinService, KWinPath, KWinInterface, QStringLiteral("visibleChanged"), this, SLOT(compositorVisibleChanged()));
++
++    const QString saver = QStringLiteral("org.freedesktop.ScreenSaver");
++    QDBusConnection::sessionBus().connect(saver, QStringLiteral("/ScreenSaver"), saver, QStringLiteral("ActiveChanged"), this, SLOT(setLocked(bool)));
++    setLocked(false);
++
++    QDBusConnection::sessionBus().registerObject(QStringLiteral("/Keyboard"), this, QDBusConnection::ExportScriptableSlots);
++    QDBusConnection::sessionBus().registerService(QStringLiteral("local.legion.Keyboard"));
++    const auto hideForPhysicalKeyboard = [this] {
++        m_requested = false;
++        if (m_physicalKeyboard.attached() && window()) {
++            QGuiApplication::inputMethod()->setVisible(false);
++            window()->setVisible(false);
++        }
++    };
++    connect(&m_physicalKeyboard, &PhysicalKeyboard::attachedChanged, this, hideForPhysicalKeyboard);
++    // The window starts out visible, and the compositor shows it whenever it is
++    QTimer::singleShot(500, this, hideForPhysicalKeyboard);
++
++    // Written by the settings page
++    loadSettings();
++    m_settings = KConfigWatcher::create(KSharedConfig::openConfig(QStringLiteral("legion-keyboardrc")));
++    connect(m_settings.get(), &KConfigWatcher::configChanged, this, &InputListenerItem::loadSettings);
++
++    m_suggestTimer.setSingleShot(true);
++    m_suggestTimer.setInterval(60);
++    connect(&m_suggestTimer, &QTimer::timeout, this, &InputListenerItem::updateSuggestions);
++    connect(&m_input, &InputPlugin::contextChanged, &m_suggestTimer, qOverload<>(&QTimer::start));
++    connect(&m_input, &InputPlugin::contentTypeChanged, &m_suggestTimer, qOverload<>(&QTimer::start));
++    connect(&m_input, &InputPlugin::surroundingTextChanged, &m_suggestTimer, qOverload<>(&QTimer::start));
++
++    connect(&m_input, &InputPlugin::contextChanged, this, &InputListenerItem::updateTerminal);
++    connect(&m_input, &InputPlugin::contentTypeChanged, this, &InputListenerItem::updateTerminal);
++
++    m_lateTimer.setSingleShot(true);
++    m_lateTimer.setInterval(PredictMs);
++    connect(&m_lateTimer, &QTimer::timeout, this, &InputListenerItem::updateSuggestions);
++    connect(predictor(), &Predictor::predicted, this, &InputListenerItem::updateSuggestions);
++
+     // Grab and listen to physical keyboard input
+     m_input.setGrabbing(true);
+ 
+@@ -60,6 +128,13 @@ InputListenerItem::InputListenerItem()
+ 
+     connect(&m_input, &InputPlugin::contextChanged, this, [this] {
+         const bool hasContext = m_input.hasContext();
++        if (!hasContext && holdOpen()) {
++            return;
++        }
++        if (!m_holding) {
++            typing()->reset(false);
++            m_correctedWord.clear();
++        }
+ 
+         // Cancel any pending overlay state when the input context changes (focus loss or target swap)
+         if (m_overlayController) {
+@@ -68,8 +143,13 @@ InputListenerItem::InputListenerItem()
+ 
+         if (hasContext) {
+             QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
+-            QGuiApplication::inputMethod()->show();
++            if (dismissed()) {
++                deactivate();
++            } else if (!staysHidden()) {
++                QGuiApplication::inputMethod()->show();
++            }
+         } else {
++            m_requested = false;
+             QGuiApplication::inputMethod()->setVisible(false);
+         }
+     });
+@@ -83,9 +163,21 @@ InputListenerItem::InputListenerItem()
+             m_overlayController->handleSurroundingTextChanged();
+         }
+ 
++        if (const QString word = typing()->word(); !m_holding && word.size() > 4) {
++            // Start afresh when the cursor was moved elsewhere. Reports may lag behind fast typing.
++            const QString before = textBeforeCursor();
++            bool found = false;
++            for (int lag = 0; lag <= 4 && !found; ++lag) {
++                found = before.endsWith(word.chopped(lag));
++            }
++            if (!found) {
++                typing()->reset(false);
++            }
++        }
++
+         if (m_input.hasContext()) {
+             // Re-activate when text input activates, and there is context
+-            if (!window()->isVisible()) {
++            if (!window()->isVisible() && !staysHidden()) {
+                 QGuiApplication::inputMethod()->setVisible(true);
+             }
+ 
+@@ -96,11 +188,15 @@ InputListenerItem::InputListenerItem()
+         }
+     });
+     connect(&m_input, &InputPlugin::deactivate, this, [this] {
++        if (m_holding) {
++            return;
++        }
+         QGuiApplication::inputMethod()->setVisible(false);
+         QGuiApplication::inputMethod()->reset();
+     });
+-    connect(&m_input, &InputPlugin::resetRequested, this, [] {
++    connect(&m_input, &InputPlugin::resetRequested, this, [this] {
+         QGuiApplication::inputMethod()->reset();
++        fieldReturned();
+     });
+     connect(QGuiApplication::inputMethod(), &QInputMethod::visibleChanged, this, [this] {
+         window()->setVisible(QGuiApplication::inputMethod()->isVisible());
+@@ -214,6 +310,9 @@ QVariant InputListenerItem::inputMethodQuery(Qt::InputMethodQuery query) const
+         // It deals poorly with current external cursor position change
+         // logic, and causes problems when selecting text with a mouse.
+         qtHints |= Qt::ImhNoPredictiveText;
++        if (m_terminal) {
++            qtHints |= Qt::ImhNoAutoUppercase;
++        }
+ 
+         // if (imHints & InputPlugin::content_hint_default) { }
+         if (imHints & InputPlugin::content_hint_password) {
+@@ -332,6 +431,15 @@ QVariant InputListenerItem::inputMethodQuery(Qt::InputMethodQuery query) const
+ 
+ void InputListenerItem::keyPressEvent(QKeyEvent *event)
+ {
++    // Keys of the layout that are for the keyboard itself
++    if (event->key() == Qt::Key_Launch0) {
++        Q_EMIT emojiRequested();
++        return;
++    }
++    if (event->key() == Qt::Key_Launch1) {
++        hideKeyboard();
++        return;
++    }
+     if (IGNORED_KEYS->find(event->key()) != IGNORED_KEYS->end()) {
+         return;
+     }
+@@ -340,7 +448,7 @@ void InputListenerItem::keyPressEvent(QKeyEvent *event)
+     for (auto key : keys) {
+         // Simulate key press only if it's not textual
+         if (event->text().isEmpty() || key == XKB_KEY_Return) { // (return is technically "\n")
+-            m_input.keysym(QDateTime::currentMSecsSinceEpoch(), key, InputPlugin::Pressed, 0);
++            sendKeysym(key, true);
+         }
+     }
+ }
+@@ -355,10 +463,10 @@ void InputListenerItem::keyReleaseEvent(QKeyEvent *event)
+     for (auto key : keys) {
+         if (event->text().isEmpty() || key == XKB_KEY_Return) { // (return is technically "\n")
+             // Simulate the keyboard press for non textual keys
+-            m_input.keysym(QDateTime::currentMSecsSinceEpoch(), key, InputPlugin::Released, 0);
++            sendKeysym(key, false);
+         } else {
+             // If we have text coming as a key event, use it to commit the string
+-            m_input.commit(event->text());
++            typeText(event->text());
+         }
+     }
+ }
+@@ -429,4 +537,510 @@ void InputListenerItem::inputMethodEvent(QInputMethodEvent *event)
+     m_input.setPreEditString(preedit);
+ }
+ 
++/// The files that come with the keyboard: words, corrections and emoji.
++static QString sharedDir()
++{
++    return qEnvironmentVariable("LEGION_KEYBOARD_SHARED", QStringLiteral("/usr/share/legion-touch/keyboard"));
++}
++
++/// The user's own files: learned words and the prediction model.
++static QString dataDir()
++{
++    return qEnvironmentVariable("LEGION_KEYBOARD_DATA", QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/legion-keyboard"));
++}
++
++Typing *InputListenerItem::typing()
++{
++    static auto *typing = new Typing(dataDir(), sharedDir(), qGuiApp);
++    return typing;
++}
++
++Predictor *InputListenerItem::predictor()
++{
++    static auto *predictor = new Predictor(dataDir(), qGuiApp);
++    return predictor;
++}
++
++bool InputListenerItem::staysHidden() const
++{
++    return dismissed() || (m_physicalKeyboard.attached() && !m_requested);
++}
++
++bool InputListenerItem::dismissed() const
++{
++    return m_dismissed.isValid() && m_dismissed.elapsed() < DismissMs;
++}
++
++void InputListenerItem::deactivate()
++{
++    auto message = QDBusMessage::createMethodCall(KWinService, KWinPath, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Set"));
++    message << KWinInterface << QStringLiteral("active") << QVariant::fromValue(QDBusVariant(false));
++    QDBusConnection::sessionBus().asyncCall(message);
++}
++
++void InputListenerItem::show()
++{
++    m_requested = true;
++    m_dismissed.invalidate();
++    if (m_input.hasContext()) {
++        QGuiApplication::inputMethod()->show();
++    }
++    forceActivate();
++}
++
++void InputListenerItem::forceActivate()
++{
++    QDBusConnection::sessionBus().asyncCall(QDBusMessage::createMethodCall(KWinService, KWinPath, KWinInterface, QStringLiteral("forceActivate")));
++}
++
++bool InputListenerItem::holdOpen()
++{
++    if (dismissed() || !window() || !window()->isVisible() || !m_lastKey.isValid() || m_lastKey.elapsed() > TypingMs) {
++        m_holding = false;
++        return false;
++    }
++    if (!m_holding) {
++        m_holding = true;
++        m_reopened = 0;
++        m_holdTimer.start();
++    }
++    if (++m_reopened > 5) {
++        m_holding = false;
++        m_holdTimer.stop();
++        m_heldKeys.clear();
++        return false;
++    }
++    qCDebug(PlasmaKeyboard) << "Text field went away while typing, holding the keyboard open";
++    forceActivate();
++    return true;
++}
++
++void InputListenerItem::fieldReturned()
++{
++    if (!m_holding) {
++        return;
++    }
++    m_holding = false;
++    m_holdTimer.stop();
++    qCDebug(PlasmaKeyboard) << "Text field is back, typing" << m_heldKeys.size() << "held keys";
++    const auto held = std::exchange(m_heldKeys, {});
++    for (const QVariant &key : held) {
++        if (key.typeId() == QMetaType::QString) {
++            typeText(key.toString());
++        } else {
++            sendKeysym(key.toUInt(), true);
++            sendKeysym(key.toUInt(), false);
++        }
++    }
++}
++
++void InputListenerItem::fieldGone()
++{
++    qCDebug(PlasmaKeyboard) << "Text field did not come back, closing";
++    m_holding = false;
++    m_heldKeys.clear();
++    m_lastKey.invalidate();
++    typing()->reset(false);
++    if (m_input.hasContext()) {
++        deactivate();
++    } else {
++        QGuiApplication::inputMethod()->setVisible(false);
++        QGuiApplication::inputMethod()->reset();
++    }
++}
++
++void InputListenerItem::setLocked(bool locked)
++{
++    const bool compact = locked || qEnvironmentVariableIsSet("LEGION_KEYBOARD_COMPACT");
++    if (compact != m_compact) {
++        m_compact = compact;
++        Q_EMIT compactChanged();
++    }
++}
++
++void InputListenerItem::compositorVisibleChanged()
++{
++    // Some apps ask for the keyboard to be hidden, and straight back, without leaving the field
++    if (dismissed() || m_holding || !m_input.hasContext() || !window()->isVisible() || !m_lastKey.isValid() || m_lastKey.elapsed() > TypingMs) {
++        return;
++    }
++    auto message = QDBusMessage::createMethodCall(KWinService, KWinPath, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
++    message << KWinInterface << QStringLiteral("visible");
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
++        watcher->deleteLater();
++        const QDBusPendingReply<QDBusVariant> reply = *watcher;
++        if (reply.isError() || reply.value().variant().toBool() || m_holding || !m_input.hasContext()) {
++            return;
++        }
++        if (m_lastReopen.isValid() && m_lastReopen.elapsed() < 300) {
++            return; // the app insists
++        }
++        m_lastReopen.start();
++        qCDebug(PlasmaKeyboard) << "Keyboard was hidden while typing, showing it again";
++        forceActivate();
++    });
++}
++
++QString InputListenerItem::textBeforeCursor() const
++{
++    const QByteArray text = m_input.surroundingText().toUtf8();
++    return QString::fromUtf8(text.first(qBound(0, int(m_input.cursorPos()), int(text.size()))));
++}
++
++void InputListenerItem::loadSettings()
++{
++    const auto config = KSharedConfig::openConfig(QStringLiteral("legion-keyboardrc"));
++    config->reparseConfiguration();
++    const KConfigGroup group = config->group(QStringLiteral("General"));
++    m_autocorrect = group.readEntry("Autocorrect", true);
++    m_showSuggestions = group.readEntry("Suggestions", true);
++    typing()->loadLearned();
++    m_suggestTimer.start();
++}
++
++bool InputListenerItem::canCorrect() const
++{
++    if (m_terminal) {
++        return false;
++    }
++    if (!QLocale(QGuiApplication::inputMethod()->locale()).name().startsWith(QLatin1String("en")) || m_input.cursorPos() != m_input.anchorPos()) {
++        return false;
++    }
++    constexpr int Private = InputPlugin::content_hint_hidden_text | InputPlugin::content_hint_sensitive_data;
++    if (m_input.contentHint() & Private) {
++        return false;
++    }
++    const auto purpose = m_input.contentPurpose();
++    return purpose == InputPlugin::content_purpose_normal || purpose == InputPlugin::content_purpose_alpha;
++}
++
++bool InputListenerItem::correctWord(const QString &separator)
++{
++    const QString word = typing()->word();
++    if (word.isEmpty() || !m_autocorrect || !canCorrect()) {
++        return false;
++    }
++    // Only touch text the app has confirmed. It may lag a letter or two behind fast typing.
++    const QString before = textBeforeCursor();
++    bool confirmed = false;
++    for (int lag = 0; lag <= 2 && lag < word.size() && !confirmed; ++lag) {
++        const QString seen = word.chopped(lag);
++        const int start = before.size() - seen.size();
++        confirmed = before.endsWith(seen) && (start == 0 || QStringLiteral(" \n\t\u00a0(\"").contains(before[start - 1]));
++    }
++    // A capital in the middle of a sentence is probably a name
++    const int gap = before.lastIndexOf(QRegularExpression(QStringLiteral("\\s")));
++    const QString earlier = before.left(std::max(0, gap)).trimmed(); // left(-1) would be all of it
++    const bool newLine = before.mid(earlier.size(), gap + 1 - earlier.size()).contains(QLatin1Char('\n'));
++    if (word.size() > 1 && word[0].isUpper() && !earlier.isEmpty() && !newLine && !QStringLiteral(".!?:").contains(earlier.back())) {
++        return false;
++    }
++    const QString correction = confirmed ? typing()->correction(predictor()->likelihoods(textBeforeWord())) : QString();
++    if (correction.isEmpty()) {
++        return false;
++    }
++    const int length = word.toUtf8().size();
++    m_input.deleteSurroundingText(-length, length);
++    m_input.commit(correction + separator);
++    m_typedWord = word;
++    m_correctedWord = correction + separator;
++    return true;
++}
++
++QString InputListenerItem::textBeforeWord() const
++{
++    const QString before = textBeforeCursor();
++    const QString word = typing()->word();
++    for (int lag = 0; lag <= 2 && lag <= word.size(); ++lag) {
++        const QString earlier = before.endsWith(word.chopped(lag)) ? before.chopped(word.size() - lag) : QString();
++        if (!earlier.isEmpty() && earlier.back().isSpace()) {
++            return earlier;
++        }
++    }
++    return {};
++}
++
++void InputListenerItem::updateSuggestions()
++{
++    QStringList words;
++    int preferred = -1;
++    if (m_input.hasContext() && canCorrect()) {
++        const QString word = typing()->word();
++        QStringList predicted;
++        const QString context = window() && window()->isVisible() && !staysHidden() ? textBeforeWord() : QString();
++        if (!context.trimmed().isEmpty()) {
++            predictor()->ask(context);
++            const bool capital = word.isEmpty() ? context.endsWith(QLatin1Char('\n')) || QStringLiteral(".!?").contains(context.trimmed().back())
++                                                : word[0].isUpper();
++            const QStringList tokens = predictor()->after(context);
++            for (const QString &token : tokens) {
++                QString shown = typing()->suggestable(token);
++                if (shown.size() > word.size() && shown.startsWith(word, Qt::CaseInsensitive)) {
++                    if (capital) {
++                        shown[0] = shown[0].toUpper();
++                    }
++                    if (!predicted.contains(shown)) {
++                        predicted << shown;
++                    }
++                }
++                if (predicted.size() == 3) {
++                    break;
++                }
++            }
++        }
++        if (word.isEmpty() && !predicted.isEmpty()) {
++            words = predicted;
++        } else if (word.isEmpty() && predictor()->isReady() && m_lastKey.isValid() && m_lastKey.elapsed() < PredictMs && !textBeforeCursor().isEmpty()) {
++            m_lateTimer.start(); // nothing for a moment is calmer than words that change right away
++        } else if (word.isEmpty()) {
++            const QString before = textBeforeCursor().trimmed();
++            const bool starts = before.isEmpty() || QStringLiteral(".!?").contains(before.back());
++            words = starts ? QStringList{QStringLiteral("I"), QStringLiteral("The"), QStringLiteral("I'm")}
++                           : QStringList{QStringLiteral("the"), QStringLiteral("and"), QStringLiteral("to")};
++        } else {
++            words << word;
++            if (const QString correction = typing()->correction(predictor()->likelihoods(context)); !correction.isEmpty()) {
++                words << correction;
++                preferred = m_autocorrect ? 1 : -1;
++            }
++            const QStringList longer = predicted + typing()->completions(3);
++            for (const QString &candidate : longer) {
++                if (words.size() < 3 && !words.contains(candidate)) {
++                    words << candidate;
++                }
++            }
++        }
++    }
++    if (!m_showSuggestions) {
++        words.clear();
++        preferred = -1;
++    }
++    if (words != m_suggestions || preferred != m_preferredSuggestion) {
++        m_suggestions = words;
++        m_preferredSuggestion = preferred;
++        Q_EMIT suggestionsChanged();
++    }
++}
++
++void InputListenerItem::chooseSuggestion(int index)
++{
++    // The bar may be a moment behind fast typing
++    m_suggestTimer.stop();
++    updateSuggestions();
++    if (m_holding || index < 0 || index >= m_suggestions.size()) {
++        return;
++    }
++    m_lastKey.start();
++    const QString word = typing()->word();
++    if (index == 0 && m_preferredSuggestion >= 0) {
++        typing()->learn(word); // insisted on their own spelling
++    }
++    if (!word.isEmpty()) {
++        const int length = word.toUtf8().size();
++        m_input.deleteSurroundingText(-length, length);
++    }
++    m_input.commit(m_suggestions[index] + QLatin1Char(' '));
++    m_correctedWord.clear();
++    m_restoredWord.clear();
++    m_autoSpace = true;
++    typing()->reset(true);
++    m_suggestTimer.start();
++}
++
++void InputListenerItem::sendShortcut(quint32 scancode, bool shift)
++{
++    if (m_holding || !m_input.hasContext()) {
++        return;
++    }
++    m_lastKey.start();
++    m_correctedWord.clear();
++    m_restoredWord.clear();
++    m_autoSpace = false;
++    typing()->reset(false);
++    constexpr quint32 Shift = 1;
++    constexpr quint32 Control = 4;
++    m_input.shortcut(scancode, Control | (shift ? Shift : 0));
++    m_suggestTimer.start();
++}
++
++void InputListenerItem::undo()
++{
++    sendShortcut(KEY_Z);
++}
++
++void InputListenerItem::redo()
++{
++    sendShortcut(KEY_Z, true);
++}
++
++void InputListenerItem::paste()
++{
++    sendShortcut(KEY_V, m_terminal);
++}
++
++void InputListenerItem::backspace()
++{
++    sendKeysym(XKB_KEY_BackSpace, true);
++    sendKeysym(XKB_KEY_BackSpace, false);
++}
++
++void InputListenerItem::insertText(const QString &text)
++{
++    typeText(text);
++}
++
++void InputListenerItem::pressKey(int key)
++{
++    static const QHash<int, uint32_t> syms{{Qt::Key_Escape, XKB_KEY_Escape}, {Qt::Key_Tab, XKB_KEY_Tab},   {Qt::Key_Left, XKB_KEY_Left},
++                                           {Qt::Key_Right, XKB_KEY_Right},   {Qt::Key_Up, XKB_KEY_Up},     {Qt::Key_Down, XKB_KEY_Down}};
++    if (const uint32_t sym = syms.value(key)) {
++        sendKeysym(sym, true);
++        sendKeysym(sym, false);
++    }
++}
++
++void InputListenerItem::setApp(const QString &id)
++{
++    static QHash<QString, bool> known;
++    if (!known.contains(id)) {
++        QFile entry(QStandardPaths::locate(QStandardPaths::ApplicationsLocation, id + QStringLiteral(".desktop")));
++        static const QRegularExpression category(QStringLiteral("^Categories=(.*;)?TerminalEmulator(;|$)"), QRegularExpression::MultilineOption);
++        known.insert(id, !id.isEmpty() && entry.open(QIODevice::ReadOnly) && QString::fromUtf8(entry.readAll()).contains(category));
++    }
++    m_terminalApp = known.value(id);
++    updateTerminal();
++}
++
++void InputListenerItem::updateTerminal()
++{
++    // A password field here is the lock screen's or a dialog's, over the terminal
++    const bool terminal = (m_terminalApp && m_input.contentPurpose() != InputPlugin::content_purpose_password) || (m_input.hasContext() && m_input.contentPurpose() == InputPlugin::content_purpose_terminal);
++    if (terminal == m_terminal) {
++        return;
++    }
++    m_terminal = terminal;
++    m_modifiers = 0;
++    typing()->setLiteral(terminal);
++    typing()->reset(false);
++    m_correctedWord.clear();
++    m_restoredWord.clear();
++    m_autoSpace = false;
++    QGuiApplication::inputMethod()->update(Qt::ImHints);
++    m_suggestTimer.start();
++    Q_EMIT modifiersChanged();
++    Q_EMIT terminalChanged();
++}
++
++bool InputListenerItem::sendModified(uint32_t sym)
++{
++    if (m_modifiers == 0) {
++        return false;
++    }
++    const int modifiers = std::exchange(m_modifiers, 0);
++    Q_EMIT modifiersChanged();
++    m_input.shortcutFor(sym, modifiers);
++    return true;
++}
++
++QStringList InputListenerItem::emojiCategories() const
++{
++    QFile file(sharedDir() + QStringLiteral("/emoji.txt"));
++    return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts) : QStringList();
++}
++
++void InputListenerItem::hideKeyboard()
++{
++    m_dismissed.start();
++    m_requested = false;
++    fieldGone();
++}
++
++void InputListenerItem::typeText(const QString &text)
++{
++    m_lastKey.start();
++    m_suggestTimer.start();
++    if (m_holding) {
++        m_heldKeys << text;
++        return;
++    }
++    if (text.size() == 1 && sendModified(xkb_utf32_to_keysym(text[0].unicode()))) {
++        return;
++    }
++    m_correctedWord.clear();
++    const QString before = textBeforeCursor();
++    const bool startsWord = typing()->word().isEmpty() && (before.isEmpty() || before.back().isSpace());
++    static const QString separators = QStringLiteral(" .,!?;:)");
++    const bool separates = text.size() == 1 && separators.contains(text[0]);
++    if (const QString restored = std::exchange(m_restoredWord, QString()); separates && !restored.isEmpty() && before.endsWith(restored)) {
++        typing()->learn(restored);
++    }
++    if (std::exchange(m_autoSpace, false) && separates && text != QLatin1String(" ") && before.endsWith(QLatin1Char(' '))) {
++        m_input.deleteSurroundingText(-1, 1);
++    }
++    if (!separates || !correctWord(text)) {
++        m_input.commit(text);
++    }
++    if (startsWord) {
++        typing()->reset(true);
++    }
++    typing()->typed(text);
++}
++
++bool InputListenerItem::backspaceUndoesCorrection()
++{
++    const QString corrected = std::exchange(m_correctedWord, QString());
++    if (corrected.isEmpty() || !textBeforeCursor().endsWith(corrected)) {
++        return false;
++    }
++    const int length = corrected.toUtf8().size();
++    m_input.deleteSurroundingText(-length, length);
++    m_input.commit(m_typedWord);
++    m_restoredWord = m_typedWord;
++    typing()->reset(false);
++    return true;
++}
++
++void InputListenerItem::sendKeysym(uint32_t sym, bool pressed)
++{
++    m_lastKey.start();
++    m_suggestTimer.start();
++    m_autoSpace = false;
++    if (m_holding) {
++        if (pressed) {
++            m_heldKeys << QVariant::fromValue<uint>(sym);
++        }
++        return;
++    }
++    if (pressed && sendModified(sym)) {
++        m_modifiedKey = sym;
++        return;
++    }
++    if (!pressed && sym == std::exchange(m_modifiedKey, 0)) {
++        return;
++    }
++    const auto send = [this, sym, pressed] {
++        m_input.keysym(QDateTime::currentMSecsSinceEpoch(), sym, pressed ? InputPlugin::Pressed : InputPlugin::Released, 0);
++    };
++    if (sym == XKB_KEY_BackSpace && pressed) {
++        if (backspaceUndoesCorrection()) {
++            return;
++        }
++        typing()->backspace();
++    } else if (sym == XKB_KEY_Return && pressed) {
++        const bool corrected = correctWord(QString());
++        m_correctedWord.clear();
++        typing()->reset(true);
++        if (corrected) {
++            // Let the app take in the corrected word before it acts on Return
++            QTimer::singleShot(40, this, send);
++            return;
++        }
++    } else if (pressed && sym < XKB_KEY_Shift_L) {
++        m_correctedWord.clear();
++        typing()->reset(false);
++    }
++    send();
++}
++
+ #include "moc_inputlisteneritem.cpp"
+diff --git a/src/inputlisteneritem.h b/src/inputlisteneritem.h
+index 1478c67..d8d26de 100644
+--- a/src/inputlisteneritem.h
++++ b/src/inputlisteneritem.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include <KConfigWatcher>
++
+ #include <QQuickItem>
+ #include <QQuickWindow>
+ #include <QVirtualKeyboardInputEngine>
+@@ -16,12 +18,20 @@
+ #include <xkbcommon/xkbcommon.h>
+ 
+ #include "inputplugin.h"
++#include "physicalkeyboard.h"
++
++#include <QElapsedTimer>
++#include <QTimer>
++#include <QVariant>
+ 
+ class OverlayController;
++class Predictor;
++class Typing;
+ 
+ class InputListenerItem : public QQuickItem
+ {
+     Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "local.legion.Keyboard")
+     QML_ELEMENT
+ 
+     Q_PROPERTY(QVirtualKeyboardInputEngine *engine WRITE setEngine)
+@@ -34,6 +44,17 @@ class InputListenerItem : public QQuickItem
+      */
+     Q_PROPERTY(OverlayController *overlayController READ overlayController CONSTANT)
+ 
++    /// Three words for the bar above the keys, or none.
++    /// Whether the text goes to a terminal, which needs other keys and no help with words.
++    Q_PROPERTY(bool terminal MEMBER m_terminal NOTIFY terminalChanged)
++    /// Whether this is the login or lock screen, where the keyboard takes less room.
++    Q_PROPERTY(bool compact MEMBER m_compact NOTIFY compactChanged)
++    /// Held for the next key: 4 for Control, 8 for Alt.
++    Q_PROPERTY(int modifiers MEMBER m_modifiers NOTIFY modifiersChanged)
++    Q_PROPERTY(QStringList suggestions MEMBER m_suggestions NOTIFY suggestionsChanged)
++    /// Which of them space would pick, or -1.
++    Q_PROPERTY(int preferredSuggestion MEMBER m_preferredSuggestion NOTIFY suggestionsChanged)
++
+ public:
+     InputListenerItem();
+ 
+@@ -50,11 +71,97 @@ public:
+      */
+     OverlayController *overlayController() const;
+ 
++    static Typing *typing();
++
++    Q_INVOKABLE void chooseSuggestion(int index);
++    Q_INVOKABLE void undo();
++    Q_INVOKABLE void redo();
++    Q_INVOKABLE void paste();
++    Q_INVOKABLE void backspace();
++    Q_INVOKABLE void insertText(const QString &text);
++    /// Presses Escape, Tab or an arrow key, by its Qt::Key.
++    Q_INVOKABLE void pressKey(int key);
++    /// One string of space-separated emoji per category.
++    Q_INVOKABLE QStringList emojiCategories() const;
++    Q_INVOKABLE void hideKeyboard();
++
+ Q_SIGNALS:
++    void suggestionsChanged();
++    void emojiRequested();
++    void terminalChanged();
++    void compactChanged();
++    void modifiersChanged();
+     void keyNavigationPressed(int key);
+     void keyNavigationReleased(int key);
+ 
++public Q_SLOTS:
++    /// D-Bus: show the keyboard even though a physical one is attached.
++    Q_SCRIPTABLE void show();
++    /// D-Bus: which app is in front, by the name of its desktop file.
++    Q_SCRIPTABLE void setApp(const QString &id);
++
++private Q_SLOTS:
++    void compositorVisibleChanged();
++    void setLocked(bool locked);
++
+ private:
++    // Apps often drop and re-create their text field for a moment while you type.
++    // Keep the keyboard open through that, holding on to keys pressed meanwhile.
++    bool holdOpen();
++    void fieldReturned();
++    void fieldGone();
++    void forceActivate();
++
++    void typeText(const QString &text);
++    void updateTerminal();
++    void loadSettings();
++    KConfigWatcher::Ptr m_settings;
++    bool m_autocorrect = true;
++    bool m_showSuggestions = true;
++    /// Sends @p sym with the held modifiers and lets go of them. Returns false if none are held.
++    bool sendModified(uint32_t sym);
++    bool m_terminal = false;
++    bool m_terminalApp = false;
++    int m_modifiers = 0;
++    uint32_t m_modifiedKey = 0; // its release is still to come
++    void sendShortcut(quint32 scancode, bool shift = false);
++    void sendKeysym(uint32_t sym, bool pressed);
++    bool backspaceUndoesCorrection();
++    /// Corrects the word before the cursor, adding @p separator. Returns whether it did.
++    bool correctWord(const QString &separator);
++    bool canCorrect() const;
++    QString textBeforeCursor() const;
++
++    /// With a physical keyboard attached, only an explicit request shows this one.
++    bool staysHidden() const;
++    /// Whether the user has hidden the keyboard only a moment ago.
++    bool dismissed() const;
++    void deactivate();
++    QElapsedTimer m_dismissed;
++    bool m_compact = false;
++
++    PhysicalKeyboard m_physicalKeyboard;
++    void updateSuggestions();
++    /// The text before the word being typed, or a null string if the app hasn't caught up.
++    QString textBeforeWord() const;
++    Predictor *predictor();
++    QTimer m_lateTimer; // stops waiting for a prediction
++    QTimer m_suggestTimer;
++    QStringList m_suggestions;
++    int m_preferredSuggestion = -1;
++    bool m_autoSpace = false; // the space before the cursor came with a suggestion
++    bool m_requested = false;
++    bool m_holding = false;
++    int m_reopened = 0;
++    QTimer m_holdTimer;
++    QElapsedTimer m_lastKey;
++    QElapsedTimer m_lastReopen;
++    QList<QVariant> m_heldKeys; // QString to type, or uint keysym to click
++    QString m_typedWord;
++    QString m_correctedWord; // including the separator after it
++    /// Restored by backspace; learned if the user then carries on to the next word.
++    QString m_restoredWord;
++
+     InputPlugin m_input;
+     OverlayController *m_overlayController = nullptr;
+     bool m_keyboardNavigationActive = false;
+diff --git a/src/inputmethod.cpp b/src/inputmethod.cpp
+index c632b5f..49e8997 100644
+--- a/src/inputmethod.cpp
++++ b/src/inputmethod.cpp
+@@ -128,6 +128,22 @@ Keyboard::~Keyboard()
+     //        release();
+ }
+ 
++std::pair<uint32_t, bool> Keyboard::keyFor(xkb_keysym_t sym) const
++{
++    if (mXkbKeymap) {
++        const auto keymap = mXkbKeymap.get();
++        for (xkb_level_index_t level = 0; level < 2; ++level) {
++            for (auto code = xkb_keymap_min_keycode(keymap); code <= xkb_keymap_max_keycode(keymap); ++code) {
++                const xkb_keysym_t *syms = nullptr;
++                if (xkb_keymap_key_get_syms_by_level(keymap, code, 0, level, &syms) == 1 && syms[0] == sym) {
++                    return {code - 8, level == 1};
++                }
++            }
++        }
++    }
++    return {0, false};
++}
++
+ void Keyboard::keyboard_keymap(uint32_t format, int32_t fd, uint32_t size)
+ {
+     mKeymapFormat = format;
+diff --git a/src/inputmethod_p.h b/src/inputmethod_p.h
+index 895165a..cc6fa16 100644
+--- a/src/inputmethod_p.h
++++ b/src/inputmethod_p.h
+@@ -94,6 +94,9 @@ public:
+     Keyboard(::wl_keyboard *keyboard, InputMethodContext *parent);
+     ~Keyboard();
+ 
++    /// The evdev code of the key that types @p sym, and whether it takes Shift. 0 if there is none.
++    std::pair<uint32_t, bool> keyFor(xkb_keysym_t sym) const;
++
+ Q_SIGNALS:
+     void keyPressed(QKeyEvent *keyEvent);
+     void keyReleased(QKeyEvent *keyEvent);
+diff --git a/src/inputplugin.cpp b/src/inputplugin.cpp
+index 9b14cbf..b048140 100644
+--- a/src/inputplugin.cpp
++++ b/src/inputplugin.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "inputplugin.h"
+ #include "inputmethod_p.h"
++#include <QDateTime>
+ 
+ InputPlugin::InputPlugin(InputMethod *inputMethod)
+ {
+@@ -106,6 +107,29 @@ void InputPlugin::keysym(uint timestamp, uint sym, KeyState state, uint modifier
+     m_context->keysym(m_context->m_latestSerial, timestamp, sym, state, modifiers);
+ }
+ 
++void InputPlugin::shortcut(quint32 scancode, quint32 modifiers)
++{
++    if (!m_context) {
++        return;
++    }
++    const uint32_t serial = m_context->m_lastKeyboardSerial;
++    const auto time = uint32_t(QDateTime::currentMSecsSinceEpoch());
++    m_context->modifiers(serial, modifiers, 0, 0, 0);
++    m_context->key(serial, time, scancode, Pressed);
++    m_context->key(serial, time, scancode, Released);
++    m_context->modifiers(serial, 0, 0, 0, 0);
++}
++
++bool InputPlugin::shortcutFor(uint32_t sym, quint32 modifiers)
++{
++    const auto [scancode, shift] = m_keyboard ? m_keyboard->keyFor(sym) : std::pair<uint32_t, bool>(0, false);
++    if (scancode == 0) {
++        return false;
++    }
++    shortcut(scancode, modifiers | (shift ? 1 : 0));
++    return true;
++}
++
+ void InputPlugin::key(KeyState state, quint32 scancode)
+ {
+     if (!m_context) {
+diff --git a/src/inputplugin.h b/src/inputplugin.h
+index 9a51153..85c4371 100644
+--- a/src/inputplugin.h
++++ b/src/inputplugin.h
+@@ -78,6 +78,10 @@ public:
+     };
+     void keysym(uint timestamp, uint sym, KeyState state, uint modifiers);
+     void key(KeyState state, quint32 scancode);
++    /// Clicks a key by its evdev code with modifiers held, the way a physical keyboard would.
++    void shortcut(quint32 scancode, quint32 modifiers);
++    /// The same for the key that types @p sym, adding Shift if it takes that. Returns whether there is one.
++    bool shortcutFor(uint32_t sym, quint32 modifiers);
+ 
+     ContentHint contentHint() const;
+     ContentPurpose contentPurpose() const;
+diff --git a/src/main.cpp b/src/main.cpp
+index 7f51c24..f024546 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -6,6 +6,8 @@
+ */
+ 
+ #include "config-plasma-keyboard.h"
++#include "inputlisteneritem.h"
++#include "typing.h"
+ #include "inputpanelintegration.h"
+ #include "layoutpathhelper.h"
+ #include "logging.h"
+@@ -22,6 +24,7 @@
+ #include <QDir>
+ #include <QGuiApplication>
+ #include <QQmlApplicationEngine>
++#include <QQmlContext>
+ #include <QQuickWindow>
+ #include <QWindow>
+ #include <qpa/qwindowsysteminterface.h>
+@@ -38,6 +41,9 @@ int main(int argc, char **argv)
+     qputenv("QT_IM_MODULE", QByteArray("qtvirtualkeyboard"));
+ 
+     initLayoutsPath();
++    if (const QByteArray layouts = qgetenv("LEGION_KEYBOARD_LAYOUTS"); !layouts.isEmpty()) {
++        qputenv("QT_VIRTUALKEYBOARD_LAYOUT_PATH", layouts);
++    }
+ 
+     QGuiApplication application(argc, argv);
+ 
+@@ -88,6 +94,7 @@ int main(int argc, char **argv)
+     // clang-format on
+ 
+     QQmlApplicationEngine view;
++    view.rootContext()->setContextProperty(QStringLiteral("legionTyping"), QVariant::fromValue<QObject *>(InputListenerItem::typing()));
+     KLocalization::setupLocalizedContext(&view);
+ 
+     QObject::connect(&view, &QQmlApplicationEngine::objectCreated, &application, [](QObject *object) {
+diff --git a/src/physicalkeyboard.cpp b/src/physicalkeyboard.cpp
+new file mode 100644
+index 0000000..31166bd
+--- /dev/null
++++ b/src/physicalkeyboard.cpp
+@@ -0,0 +1,63 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
++*/
++#include "physicalkeyboard.h"
++
++#include <QDir>
++#include <QFile>
++
++static const QString s_sysfs = qEnvironmentVariable("LEGION_KEYBOARD_SYSFS", QStringLiteral("/sys/class/input"));
++
++static QString read(const QString &path)
++{
++    QFile file(path);
++    return file.open(QIODevice::ReadOnly) ? QString::fromLatin1(file.readAll()).trimmed() : QString();
++}
++
++static bool isRealKeyboard(const QString &dir)
++{
++    // The key bitmap is printed as 64-bit words, highest first
++    const QStringList words = read(dir + QStringLiteral("/capabilities/key")).split(QLatin1Char(' '), Qt::SkipEmptyParts);
++    if (words.isEmpty()) {
++        return false;
++    }
++    constexpr quint64 Letters = (0x3ffull << 16) | (0x1ffull << 30) | (0x7full << 44); // KEY_Q..P, A..L, Z..M
++    if ((words.last().toULongLong(nullptr, 16) & Letters) != Letters) {
++        return false;
++    }
++    const QString bus = read(dir + QStringLiteral("/id/bustype"));
++    const QString vendor = read(dir + QStringLiteral("/id/vendor"));
++    const QString product = read(dir + QStringLiteral("/id/product"));
++    const bool builtIn = bus == QLatin1String("0011"); // i8042
++    const bool legionController = vendor == QLatin1String("17ef") && product.startsWith(QLatin1String("61"));
++    const bool valveController = vendor == QLatin1String("28de");
++    // Bluetooth keyboards also live under /devices/virtual, but in misc/uhid
++    const bool made = QFileInfo(dir).canonicalFilePath().contains(QLatin1String("/devices/virtual/input/"));
++    return !builtIn && !legionController && !valveController && !made;
++}
++
++PhysicalKeyboard::PhysicalKeyboard(QObject *parent)
++    : QObject(parent)
++{
++    m_settle.setSingleShot(true);
++    m_settle.setInterval(400);
++    connect(&m_settle, &QTimer::timeout, this, &PhysicalKeyboard::scan);
++    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, &m_settle, qOverload<>(&QTimer::start));
++    m_watcher.addPath(qEnvironmentVariable("LEGION_KEYBOARD_SYSFS", QStringLiteral("/dev/input")));
++    scan();
++}
++
++void PhysicalKeyboard::scan()
++{
++    bool found = false;
++    const QStringList devices = QDir(s_sysfs).entryList({QStringLiteral("input*")}, QDir::Dirs | QDir::NoDotAndDotDot);
++    for (const QString &device : devices) {
++        found = found || isRealKeyboard(s_sysfs + QLatin1Char('/') + device);
++    }
++    if (m_attached != found) {
++        m_attached = found;
++        Q_EMIT attachedChanged();
++    }
++}
++
++#include "moc_physicalkeyboard.cpp"
+diff --git a/src/physicalkeyboard.h b/src/physicalkeyboard.h
+new file mode 100644
+index 0000000..3108f18
+--- /dev/null
++++ b/src/physicalkeyboard.h
+@@ -0,0 +1,35 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
++*/
++#pragma once
++
++#include <QFileSystemWatcher>
++#include <QObject>
++#include <QTimer>
++
++/**
++ * Tells whether a real keyboard is attached. Handheld controllers also present themselves
++ * as keyboards, so those, the built-in buttons and virtual devices are left out.
++ */
++class PhysicalKeyboard : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit PhysicalKeyboard(QObject *parent = nullptr);
++
++    bool attached() const
++    {
++        return m_attached;
++    }
++
++Q_SIGNALS:
++    void attachedChanged();
++
++private:
++    void scan();
++
++    QFileSystemWatcher m_watcher;
++    QTimer m_settle;
++    bool m_attached = false;
++};
+diff --git a/src/predictor.cpp b/src/predictor.cpp
+new file mode 100644
+index 0000000..52beab7
+--- /dev/null
++++ b/src/predictor.cpp
+@@ -0,0 +1,316 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
++*/
++#include "predictor.h"
++#include "logging.h"
++#include "typing.h"
++
++#include <QDir>
++#include <QElapsedTimer>
++#include <QFile>
++#include <QFileInfo>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QLocalSocket>
++#include <QRegularExpression>
++#include <QSettings>
++#include <QStandardPaths>
++
++#include <csignal>
++#include <sys/prctl.h>
++#include <unistd.h>
++
++using namespace Qt::StringLiterals;
++
++namespace
++{
++constexpr int IdleMs = 5 * 60 * 1000;
++constexpr int GameCheckMs = 3000;
++constexpr int AnswerMs = 1500;
++constexpr int MaxFailures = 3;
++constexpr qint64 SpareKb = 500 * 1024; // to leave free besides the model, for its working memory and other apps
++
++QByteArray contents(const QString &path)
++{
++    QFile file(path);
++    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
++}
++
++bool enoughMemory(const QString &model)
++{
++    static const QRegularExpression available(u"MemAvailable:\\s+(\\d+)"_s);
++    const auto match = available.match(QString::fromLatin1(contents(u"/proc/meminfo"_s)));
++    return !match.hasMatch() || match.captured(1).toLongLong() > QFileInfo(model).size() / 1024 + SpareKb;
++}
++
++bool isGameProcess(const QString &pid)
++{
++    // The keyboard runs in a sandbox, from which only the command lines of other processes can be read
++    const QList<QByteArray> command = contents("/proc/"_L1 + pid + "/cmdline"_L1).split('\0');
++    // Steam starts every game with "reaper SteamLaunch AppId=...", Lutris with its wrapper
++    if (command.contains("SteamLaunch") || std::any_of(command.begin(), command.begin() + std::min<qsizetype>(3, command.size()), [](const QByteArray &part) {
++            return part.endsWith("lutris-wrapper");
++        })) {
++        return true;
++    }
++    // Any Windows program, except the ones Wine itself keeps around
++    const QByteArray program = command.constFirst().toLower();
++    if (program.endsWith(".exe")) {
++        static const QList<QByteArray> wine{"services.exe", "explorer.exe", "winedevice.exe", "plugplay.exe", "svchost.exe", "rpcss.exe",
++                                            "tabtip.exe",   "conhost.exe",  "wineboot.exe",   "start.exe",    "steam.exe"};
++        return !wine.contains(program.mid(std::max(program.lastIndexOf('\\'), program.lastIndexOf('/')) + 1));
++    }
++    return contents("/proc/"_L1 + pid + "/comm"_L1).startsWith("gamescope");
++}
++
++// Games started from the app menu, going by their category
++bool isGameUnit(QString unit)
++{
++    static const QRegularExpression name(u"^app-(.+?)(@[^@]*\\.service|-\\d+\\.scope)$"_s);
++    const auto match = name.match(unit);
++    if (!match.hasMatch()) {
++        return false;
++    }
++    QString id = match.captured(1);
++    static const QRegularExpression escaped(u"\\\\x([0-9a-f]{2})"_s);
++    for (auto e = escaped.match(id); e.hasMatch(); e = escaped.match(id)) {
++        id.replace(e.capturedStart(), 4, QChar(e.captured(1).toInt(nullptr, 16)));
++    }
++    static QHash<QString, bool> known;
++    if (const auto it = known.constFind(id); it != known.cend()) {
++        return *it;
++    }
++    static const QRegularExpression launchers(u"steam|lutris|heroic|faugus|goverlay|bottles|protontricks|itch"_s, QRegularExpression::CaseInsensitiveOption);
++    static const QRegularExpression category(u"^Categories=(.*;)?Game(;|$)"_s, QRegularExpression::MultilineOption);
++    static const QRegularExpression throughSteam(u"^Exec=.*steam://"_s, QRegularExpression::MultilineOption);
++    const QString entry = QString::fromUtf8(contents(QStandardPaths::locate(QStandardPaths::ApplicationsLocation, id + ".desktop"_L1)));
++    const bool game = !id.contains(launchers) && entry.contains(category) && !entry.contains(throughSteam);
++    known.insert(id, game);
++    return game;
++}
++}
++
++Predictor::Predictor(const QString &dir, QObject *parent)
++    : QObject(parent)
++    , m_dir(dir + "/model/"_L1)
++    , m_program(QStandardPaths::findExecutable(u"llama-server"_s))
++    , m_socketPath(u"%1/legion-keyboard-%2.sock"_s.arg(QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation)).arg(getpid()))
++{
++    m_idle.setSingleShot(true);
++    m_idle.setInterval(IdleMs);
++    connect(&m_idle, &QTimer::timeout, this, &Predictor::stop);
++    m_gameWatch.setInterval(GameCheckMs);
++    connect(&m_gameWatch, &QTimer::timeout, this, [this] {
++        if (chosenModel() != m_model) {
++            stop(); // the next word starts the new one
++        } else if (gameRunning()) {
++            qCDebug(PlasmaKeyboard) << "A game is running, stopping word prediction";
++            stop();
++        }
++    });
++    m_server.setStandardOutputFile(QProcess::nullDevice());
++    m_server.setStandardErrorFile(QProcess::nullDevice());
++    m_server.setChildProcessModifier([] {
++        prctl(PR_SET_PDEATHSIG, SIGKILL); // never outlive the keyboard
++        // If memory runs out, this should be the first to go
++        if (FILE *score = fopen("/proc/self/oom_score_adj", "w")) {
++            fputs("900", score);
++            fclose(score);
++        }
++    });
++    const auto failed = [this] {
++        if (m_gameWatch.isActive()) { // not stopped on purpose
++            ++m_failures;
++            qCWarning(PlasmaKeyboard) << "Word prediction stopped unexpectedly";
++            stop();
++        }
++    };
++    connect(&m_server, &QProcess::finished, this, failed);
++    connect(&m_server, &QProcess::errorOccurred, this, [failed](QProcess::ProcessError error) {
++        if (error == QProcess::FailedToStart) {
++            failed();
++        }
++    });
++}
++
++Predictor::~Predictor()
++{
++    stop();
++    m_server.waitForFinished(500);
++}
++
++bool Predictor::gameRunning()
++{
++    const uint user = getuid();
++    const QString units = u"/sys/fs/cgroup/user.slice/user-%1.slice/user@%1.service/app.slice"_s.arg(user);
++    const QStringList apps = QDir(units).entryList({u"app-*"_s}, QDir::Dirs);
++    if (std::any_of(apps.begin(), apps.end(), isGameUnit)) {
++        return true;
++    }
++    const QFileInfoList processes = QDir(u"/proc"_s).entryInfoList({u"[1-9]*"_s}, QDir::Dirs);
++    return std::any_of(processes.begin(), processes.end(), [user](const QFileInfo &process) {
++        return process.ownerId() == user && isGameProcess(process.fileName());
++    });
++}
++
++QString Predictor::chosenModel() const
++{
++    const QString name = QString::fromUtf8(contents(m_dir + "use"_L1)).trimmed();
++    return name.isEmpty() || name.contains(u'/') || !QFile::exists(m_dir + name) ? QString() : m_dir + name;
++}
++
++bool Predictor::isReady() const
++{
++    return m_ready;
++}
++
++void Predictor::start()
++{
++    if (m_server.state() != QProcess::NotRunning || m_failures >= MaxFailures || m_program.isEmpty()) {
++        return;
++    }
++    // Asked on every key, so don't look again each time
++    static QElapsedTimer refused;
++    if (refused.isValid() && refused.elapsed() < GameCheckMs) {
++        return;
++    }
++    m_model = chosenModel();
++    if (m_model.isEmpty() || !enoughMemory(m_model) || gameRunning()) {
++        refused.start();
++        return;
++    }
++    refused.invalidate();
++    QFile::remove(m_socketPath);
++    ++m_session;
++    m_gameWatch.start();
++    m_server.start(m_program,
++                   {u"-m"_s, m_model, u"--host"_s, m_socketPath, u"-c"_s, u"512"_s, u"-np"_s, u"1"_s, u"-t"_s, u"2"_s, u"-ngl"_s, u"0"_s,
++                    u"--no-slots"_s, u"--no-ui"_s, u"--offline"_s, u"--cache-ram"_s, u"0"_s, u"--log-disable"_s});
++    checkHealth();
++}
++
++void Predictor::stop()
++{
++    m_idle.stop();
++    m_gameWatch.stop();
++    ++m_session;
++    m_ready = false;
++    m_busy = false;
++    m_wanted.clear();
++    m_known.clear();
++    m_answer.clear();
++    m_likelihoods.clear();
++    if (m_server.state() != QProcess::NotRunning) {
++        m_server.kill(); // it has nothing to save
++    }
++    QFile::remove(m_socketPath);
++}
++
++void Predictor::request(const QByteArray &http, int timeout, const std::function<void(const QByteArray &)> &done)
++{
++    auto socket = new QLocalSocket(this);
++    auto finish = [this, socket, done, session = m_session] {
++        if (socket->property("done").toBool()) {
++            return;
++        }
++        socket->setProperty("done", true);
++        const QByteArray reply = socket->readAll();
++        socket->deleteLater();
++        if (session == m_session) {
++            const qsizetype body = reply.indexOf("\r\n\r\n");
++            done(body > 0 && reply.startsWith("HTTP/1.1 200") ? reply.mid(body + 4) : QByteArray());
++        }
++    };
++    connect(socket, &QLocalSocket::disconnected, this, finish);
++    connect(socket, &QLocalSocket::errorOccurred, this, finish, Qt::QueuedConnection);
++    QTimer::singleShot(timeout, socket, finish);
++    connect(socket, &QLocalSocket::connected, socket, [socket, http] {
++        socket->write(http);
++    });
++    socket->connectToServer(m_socketPath);
++}
++
++void Predictor::checkHealth()
++{
++    request("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 1000, [this](const QByteArray &body) {
++        if (!body.isEmpty()) {
++            m_ready = true;
++            sendNext();
++        } else {
++            QTimer::singleShot(100, this, [this, session = m_session] {
++                if (session == m_session) {
++                    checkHealth();
++                }
++            });
++        }
++    });
++}
++
++void Predictor::ask(const QString &text)
++{
++    m_idle.start();
++    start();
++    m_wanted = text;
++    sendNext();
++}
++
++QStringList Predictor::after(const QString &text) const
++{
++    return text == m_known ? m_answer : QStringList();
++}
++
++QHash<QString, float> Predictor::likelihoods(const QString &text) const
++{
++    return text == m_known ? m_likelihoods : QHash<QString, float>();
++}
++
++void Predictor::sendNext()
++{
++    if (!m_ready || m_busy || m_wanted.isEmpty() || m_wanted == m_known) {
++        return;
++    }
++    m_busy = true;
++    const QString text = m_wanted;
++    // Moving the start in steps lets the server reuse most of its work from word to word
++    QString recent = text.mid(std::max<qsizetype>(0, (text.size() - 300 + 149) / 150 * 150));
++    if (recent.size() < text.size()) {
++        recent = recent.mid(recent.indexOf(u' ') + 1);
++    }
++    const bool newLine = recent.endsWith(u'\n');
++    while (!recent.isEmpty() && recent.back().isSpace()) {
++        recent.chop(1);
++    }
++    const QJsonObject question{{u"prompt"_s, QString("Chat messages between friends:\n"_L1 + recent + (newLine ? "\n"_L1 : ""_L1))},
++                               {u"n_predict"_s, 1},
++                               {u"n_probs"_s, 2000},
++                               {u"cache_prompt"_s, true},
++                               {u"temperature"_s, 0}};
++    const QByteArray body = QJsonDocument(question).toJson(QJsonDocument::Compact);
++    request("POST /completion HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "
++                + QByteArray::number(body.size()) + "\r\n\r\n" + body,
++            AnswerMs,
++            [this, text, newLine](const QByteArray &reply) {
++                m_busy = false;
++                m_known = text; // even without an answer, so that it isn't asked over and over
++                m_answer.clear();
++                m_likelihoods.clear();
++                const QJsonArray tokens =
++                    QJsonDocument::fromJson(reply)[u"completion_probabilities"_s][0][u"top_logprobs"_s].toArray();
++                for (const QJsonValue &token : tokens) {
++                    const QString word = token[u"token"_s].toString();
++                    // A token without a space would carry on the word before it
++                    if (word.startsWith(u' ') != newLine && !word.trimmed().isEmpty()) {
++                        m_answer << word.trimmed();
++                        const QString lower = word.trimmed().toLower();
++                        if (!m_likelihoods.contains(lower) && std::all_of(lower.begin(), lower.end(), Typing::isWordChar)) {
++                            m_likelihoods.insert(lower, token[u"logprob"_s].toDouble());
++                        }
++                    }
++                }
++                Q_EMIT predicted();
++                sendNext();
++            });
++}
++
++#include "moc_predictor.cpp"
+diff --git a/src/predictor.h b/src/predictor.h
+new file mode 100644
+index 0000000..e6dc8db
+--- /dev/null
++++ b/src/predictor.h
+@@ -0,0 +1,69 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
++*/
++#pragma once
++
++#include <QByteArray>
++#include <QHash>
++#include <QObject>
++#include <QProcess>
++#include <QStringList>
++#include <QTimer>
++
++class QLocalSocket;
++
++/**
++ * Predicts words with a small language model, run by llama-server in a process of its own.
++ *
++ * It starts when the keyboard is used and stops when that ends or a game runs. Text only goes over
++ * a socket in the user's runtime directory, and none of it is written down. Without llama-server or
++ * the model file, this does nothing.
++ */
++class Predictor : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit Predictor(const QString &dir, QObject *parent = nullptr);
++    ~Predictor() override;
++
++    /// Asks which words may follow @p text, unless that is known already. predicted() follows.
++    void ask(const QString &text);
++    /// Tokens that may follow @p text, likeliest first; empty while unknown.
++    QStringList after(const QString &text) const;
++    /// The same in lower case, with the log of each one's probability.
++    QHash<QString, float> likelihoods(const QString &text) const;
++    /// Whether an answer can be expected shortly.
++    bool isReady() const;
++
++    static bool gameRunning();
++
++Q_SIGNALS:
++    void predicted();
++
++private:
++    void start();
++    void stop();
++    void checkHealth();
++    void sendNext();
++    void request(const QByteArray &http, int timeout, const std::function<void(const QByteArray &body)> &done);
++
++    /// The model that prediction.sh has chosen, or nothing if prediction is off.
++    QString chosenModel() const;
++
++    const QString m_dir;
++    QString m_model;
++    const QString m_program;
++    QString m_socketPath;
++    QProcess m_server;
++    QTimer m_idle;
++    QTimer m_gameWatch;
++    bool m_ready = false;
++    bool m_busy = false;
++    int m_failures = 0;
++    int m_session = 0;
++    QString m_wanted;
++    QString m_known;
++    QStringList m_answer;
++    QHash<QString, float> m_likelihoods;
++};
+diff --git a/src/qml/main.qml b/src/qml/main.qml
+index 703f675..c41b10f 100644
+--- a/src/qml/main.qml
++++ b/src/qml/main.qml
+@@ -30,6 +30,7 @@ InputPanelWindow {
+ 
+             // Close language dialog
+             languageDialog.close();
++            emojiPage.open = false;
+         }
+     }
+ 
+@@ -40,6 +41,8 @@ InputPanelWindow {
+ 
+         keyboardNavigationActive: inputPanel.keyboard.navigationModeActive
+ 
++        onEmojiRequested: emojiPage.open = true
++
+         onKeyNavigationPressed: (key) => {
+             // HACK: invoke the Qt VirtualKeyboard keyboard navigation feature ourselves
+             // See https://github.com/qt/qtvirtualkeyboard/blob/6d810ac41df96f1ad984f56e17f16860bec2abbf/src/virtualkeyboard/qvirtualkeyboardinputcontext_p.h#L110
+@@ -58,6 +61,14 @@ InputPanelWindow {
+         onCandidateSelected: (index) => thing.overlayController.commitCandidate(index)
+     }
+ 
++    // The login and lock screens don't make room for the keyboard, so it leaves their password box free
++    Binding {
++        target: inputPanel.keyboard.style
++        property: "compact"
++        value: thing.compact
++        when: inputPanel.keyboard.style?.compact !== undefined
++    }
++
+     interactiveRegion: Qt.rect(panelWrapper.x, panelWrapper.y, panelWrapper.width, panelWrapper.height)
+ 
+     Kirigami.ShadowedRectangle {
+@@ -81,8 +92,8 @@ InputPanelWindow {
+             // The window isn't floating, so only curve the top
+             bottomLeftRadius: Kirigami.Units.cornerRadius
+             bottomRightRadius: Kirigami.Units.cornerRadius
+-            topLeftRadius: isFullScreenWidth ? 0 : Kirigami.Units.cornerRadius
+-            topRightRadius: isFullScreenWidth ? 0 : Kirigami.Units.cornerRadius
++            topLeftRadius: isFullScreenWidth ? 22 : Kirigami.Units.cornerRadius
++            topRightRadius: isFullScreenWidth ? 22 : Kirigami.Units.cornerRadius
+         }
+         shadow {
+             size: isFullScreenWidth ? 0 : 16
+@@ -98,13 +109,201 @@ InputPanelWindow {
+ 
+         // Never let width & height to be 0, otherwise it can cause problems for setting interactiveRegion
+         width: inputPanel.width > 0 ? (inputPanel.width + padding * 2) : 100
+-        height: inputPanel.height > 0 ? (inputPanel.height + padding * 2) : 100
++        height: inputPanel.height > 0 ? (inputPanel.height + suggestionBar.height + bottomGap + padding * 2) : 100
++        // Keeps the space bar clear of the screen edge, where swipes start
++        readonly property real bottomGap: 14
++
++        component Drawing: Image {
++            property string shapes
++            property bool filled: false
++            anchors.centerIn: parent
++            width: 27
++            height: width
++            sourceSize: Qt.size(96, 96)
++            source: "data:image/svg+xml;utf8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" stroke="'
++                    + PlasmaKeyboard.BreezeConstants.keyTextColor + '" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">' + shapes + '</svg>')
++        }
++
++        // In a terminal, the keys that phones and tablets leave out
++        Row {
++            id: terminalBar
++            visible: thing.terminal
++            anchors {
++                left: parent.left
++                right: parent.right
++                leftMargin: 3
++                rightMargin: 3
++                verticalCenter: suggestionBar.verticalCenter
++            }
++            height: suggestionBar.height
++            Repeater {
++                id: terminalKeys
++                model: [
++                    { label: "esc", key: Qt.Key_Escape }, { label: "tab", key: Qt.Key_Tab },
++                    { label: "ctrl", modifier: 4 }, { label: "alt", modifier: 8 },
++                    { shapes: '<path d="M26 16H6M14 8l-8 8 8 8"/>', key: Qt.Key_Left, repeats: true },
++                    { shapes: '<path d="M16 6v20M8 18l8 8 8-8"/>', key: Qt.Key_Down, repeats: true },
++                    { shapes: '<path d="M16 26V6M8 14l8-8 8 8"/>', key: Qt.Key_Up, repeats: true },
++                    { shapes: '<path d="M6 16h20M18 8l8 8-8 8"/>', key: Qt.Key_Right, repeats: true },
++                    { label: "|", text: "|" }, { label: "~", text: "~" }, { label: "/", text: "/" }, { label: "-", text: "-" },
++                    { shapes: '<path d="M19 27a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V13a2 2 0 0 1 2-2h3"/><rect x="12" y="5" width="15" height="19" rx="2.500"/><path d="M17 5a2.500 2.500 0 0 1 5 0"/>', paste: true }
++                ]
++                delegate: Item {
++                    id: terminalKey
++                    required property var modelData
++                    readonly property bool held: !!modelData.modifier && (thing.modifiers & modelData.modifier) !== 0
++                    width: terminalBar.width / terminalKeys.count
++                    height: terminalBar.height
++                    function act() {
++                        if (modelData.key)
++                            thing.pressKey(modelData.key);
++                        else if (modelData.modifier)
++                            thing.modifiers ^= modelData.modifier;
++                        else if (modelData.text)
++                            thing.insertText(modelData.text);
++                        else
++                            thing.paste();
++                    }
++                    Rectangle {
++                        anchors.fill: parent
++                        anchors.leftMargin: 5
++                        anchors.rightMargin: 5
++                        anchors.topMargin: 5
++                        anchors.bottomMargin: 1
++                        radius: 9
++                        color: terminalKey.held ? PlasmaKeyboard.BreezeConstants.keyTextColor
++                             : terminalPress.pressed ? PlasmaKeyboard.BreezeConstants.normalKeyPressedBackgroundColor
++                                                     : PlasmaKeyboard.BreezeConstants.normalKeyBackgroundColor
++                        Drawing {
++                            visible: !!terminalKey.modelData.shapes
++                            width: 23
++                            shapes: terminalKey.modelData.shapes ?? ""
++                        }
++                        Text {
++                            anchors.centerIn: parent
++                            text: terminalKey.modelData.label ?? ""
++                            color: terminalKey.held ? PlasmaKeyboard.BreezeConstants.keyboardBackgroundColor : PlasmaKeyboard.BreezeConstants.keyTextColor
++                            font.family: PlasmaKeyboard.BreezeConstants.fontFamily
++                            font.pixelSize: 19
++                        }
++                    }
++                    MouseArea {
++                        id: terminalPress
++                        anchors.fill: parent
++                        onPressed: terminalKey.act()
++                    }
++                    Timer {
++                        running: terminalPress.pressed && !!terminalKey.modelData.repeats
++                        repeat: true
++                        interval: 400
++                        onRunningChanged: interval = 400
++                        onTriggered: { interval = 50; terminalKey.act() }
++                    }
++                }
++            }
++        }
++
++        Row {
++            visible: !thing.terminal && !thing.compact
++            anchors {
++                left: parent.left
++                leftMargin: parent.width * 0.0145
++                verticalCenter: suggestionBar.verticalCenter
++            }
++            Repeater {
++                model: [
++                    { shapes: '<path d="M10 6L4 12l6 6M4.500 12H20a6.500 6.500 0 0 1 0 13h-5"/>', act: () => thing.undo() },
++                    { shapes: '<path d="M22 6l6 6-6 6M27.500 12H12a6.500 6.500 0 0 0 0 13h5"/>', act: () => thing.redo() },
++                    { shapes: '<path d="M19 27a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V13a2 2 0 0 1 2-2h3"/><rect x="12" y="5" width="15" height="19" rx="2.500"/><path d="M17 5a2.500 2.500 0 0 1 5 0"/>', act: () => thing.paste() }
++                ]
++                delegate: Item {
++                    required property var modelData
++                    width: panelWrapper.width * 0.0425
++                    height: suggestionBar.height
++                    Rectangle {
++                        anchors.fill: parent
++                        anchors.margins: 3
++                        radius: 10
++                        color: PlasmaKeyboard.BreezeConstants.normalKeyBackgroundColor
++                        visible: press.pressed
++                    }
++                    Drawing { shapes: parent.modelData.shapes }
++                    MouseArea {
++                        id: press
++                        anchors.fill: parent
++                        onClicked: parent.modelData.act()
++                    }
++                }
++            }
++        }
++
++        Row {
++            id: suggestionBar
++            visible: !thing.terminal && !thing.compact
++            anchors {
++                top: parent.top
++                left: parent.left
++                right: parent.right
++                topMargin: parent.padding
++                leftMargin: parent.width * 0.164
++                rightMargin: parent.width * 0.166
++            }
++            height: thing.compact ? 0 : 44
++
++            Repeater {
++                model: 3
++                delegate: Item {
++                    id: suggestion
++                    required property int index
++                    readonly property string word: thing.suggestions[index] ?? ""
++                    readonly property bool preferred: thing.preferredSuggestion === index
++                    width: suggestionBar.width / 3
++                    height: suggestionBar.height
++
++                    Rectangle {
++                        anchors.fill: parent
++                        anchors.margins: 4
++                        radius: 10
++                        color: PlasmaKeyboard.BreezeConstants.normalKeyBackgroundColor
++                        visible: suggestion.word && (tap.pressed || suggestion.preferred)
++                    }
++                    Text {
++                        anchors.fill: parent
++                        anchors.margins: 8
++                        horizontalAlignment: Text.AlignHCenter
++                        verticalAlignment: Text.AlignVCenter
++                        elide: Text.ElideMiddle
++                        // Quotes: what you typed, if it would otherwise be corrected
++                        text: suggestion.index === 0 && thing.preferredSuggestion > 0 ? "“" + suggestion.word + "”" : suggestion.word
++                        color: PlasmaKeyboard.BreezeConstants.keyTextColor
++                        font.family: PlasmaKeyboard.BreezeConstants.fontFamily
++                        font.pixelSize: 19
++                    }
++                    Rectangle {
++                        anchors.right: parent.right
++                        anchors.verticalCenter: parent.verticalCenter
++                        width: 1
++                        height: parent.height * 0.55
++                        color: PlasmaKeyboard.BreezeConstants.keyTextColor
++                        opacity: 0.25
++                        visible: suggestion.index < 2 && thing.suggestions.length > 0
++                    }
++                    MouseArea {
++                        id: tap
++                        anchors.fill: parent
++                        enabled: suggestion.word
++                        onClicked: thing.chooseSuggestion(suggestion.index)
++                    }
++                }
++            }
++        }
+ 
+         InputPanel {
+             id: inputPanel
++            visible: !emojiPage.open
+             anchors {
+                 top: parent.top
+-                topMargin: parent.padding
++                topMargin: parent.padding + suggestionBar.height
+                 left: parent.left
+                 leftMargin: parent.padding
+             }
+@@ -147,9 +346,159 @@ InputPanelWindow {
+             }
+ 
+             Component.onCompleted: {
+-                VirtualKeyboardSettings.styleName = "Breeze";
++                VirtualKeyboardSettings.styleName = "LegionTouch";
+                 inputPanel.updateLocales();
+             }
+         }
++
++        // Emoji, in place of the keys
++        Item {
++            id: emojiPage
++            property bool open: false
++            property int category: 0
++            property var categories: []
++            property var recent: []
++            onOpenChanged: {
++                if (open && categories.length === 0) {
++                    categories = thing.emojiCategories().map(line => line.split(" "));
++                }
++                if (open) {
++                    show(recent.length > 0 ? -1 : 0);
++                }
++            }
++            function show(index) {
++                category = index;
++                grid.model = index < 0 ? recent : categories[index] ?? [];
++                grid.positionViewAtBeginning();
++            }
++            function insert(emoji) {
++                thing.insertText(emoji);
++                // Takes effect the next time, so that nothing moves under the finger
++                recent = [emoji].concat(recent.filter(e => e !== emoji)).slice(0, 40);
++            }
++
++            visible: open
++            x: inputPanel.x
++            y: inputPanel.y
++            width: inputPanel.width
++            height: inputPanel.height
++
++            GridView {
++                id: grid
++                anchors {
++                    fill: parent
++                    leftMargin: 12
++                    rightMargin: 12
++                    bottomMargin: tabs.height + 4
++                }
++                clip: true
++                flow: GridView.FlowTopToBottom
++                cellHeight: Math.floor(height / 4)
++                cellWidth: (width - 1) / 16
++                delegate: Item {
++                    id: cell
++                    required property string modelData
++                    width: GridView.view.cellWidth
++                    height: GridView.view.cellHeight
++                    Rectangle {
++                        anchors.fill: parent
++                        anchors.margins: 3
++                        radius: 10
++                        color: PlasmaKeyboard.BreezeConstants.normalKeyBackgroundColor
++                        visible: pick.pressed
++                    }
++                    Text {
++                        anchors.centerIn: parent
++                        text: cell.modelData
++                        font.family: "Noto Color Emoji"
++                        font.pixelSize: 36
++                    }
++                    MouseArea {
++                        id: pick
++                        anchors.fill: parent
++                        onClicked: emojiPage.insert(cell.modelData)
++                    }
++                }
++            }
++
++            component PageButton: Rectangle {
++                id: button
++                default property alias content: holder.data
++                property bool selected: false
++                property bool flat: true
++                signal tapped
++                height: parent.height
++                radius: 11
++                color: area.pressed ? PlasmaKeyboard.BreezeConstants.normalKeyPressedBackgroundColor
++                     : flat && !selected ? "transparent" : PlasmaKeyboard.BreezeConstants.normalKeyBackgroundColor
++                Item { id: holder; anchors.fill: parent }
++                property alias held: area.pressed
++                MouseArea { id: area; anchors.fill: parent; onClicked: button.tapped() }
++            }
++
++            Row {
++                id: tabs
++                anchors {
++                    left: parent.left
++                    right: parent.right
++                    bottom: parent.bottom
++                    leftMargin: 9
++                    rightMargin: 9
++                    bottomMargin: 6
++                }
++                height: 66
++                spacing: 8
++                readonly property int count: emojiPage.categories.length + 1
++
++                PageButton {
++                    flat: false
++                    width: 110
++                    onTapped: emojiPage.open = false
++                    Text {
++                        anchors.centerIn: parent
++                        text: "ABC"
++                        color: PlasmaKeyboard.BreezeConstants.keyTextColor
++                        font.family: PlasmaKeyboard.BreezeConstants.fontFamily
++                        font.pixelSize: 21
++                    }
++                }
++                Repeater {
++                    model: tabs.count
++                    delegate: PageButton {
++                        required property int index
++                        width: (tabs.width - 220 - tabs.spacing * (tabs.count + 1)) / tabs.count
++                        selected: emojiPage.category === index - 1
++                        enabled: index > 0 || emojiPage.recent.length > 0
++                        opacity: enabled ? 1 : 0.4
++                        onTapped: emojiPage.show(index - 1)
++                        Drawing {
++                            visible: index === 0
++                            shapes: '<circle cx="16" cy="16" r="12"/><path d="M16 9v7l5 3"/>'
++                        }
++                        Text {
++                            anchors.centerIn: parent
++                            visible: index > 0
++                            text: index > 0 ? emojiPage.categories[index - 1][0] : ""
++                            font.family: "Noto Color Emoji"
++                            font.pixelSize: 25
++                        }
++                    }
++                }
++                PageButton {
++                    id: erase
++                    flat: false
++                    width: 110
++                    onHeldChanged: if (held) thing.backspace()
++                    Drawing { shapes: '<path d="M11.500 7H26a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H11.500L3 16zM15 12l8 8M23 12l-8 8"/>' }
++                    Timer {
++                        running: erase.held
++                        repeat: true
++                        interval: 500
++                        onRunningChanged: interval = 500
++                        onTriggered: { interval = 60; thing.backspace() }
++                    }
++                }
++            }
++        }
+     }
+ }
+diff --git a/src/typing.cpp b/src/typing.cpp
+new file mode 100644
+index 0000000..5fc116d
+--- /dev/null
++++ b/src/typing.cpp
+@@ -0,0 +1,379 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
++*/
++#include "typing.h"
++
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QStringList>
++#include <QTextStream>
++
++#include <algorithm>
++#include <cmath>
++
++namespace
++{
++// How far, in key sizes, touches usually land from the centre of the key they were meant for
++constexpr double Spread = 0.42;
++// Within this distance of the centre the key pressed is always the key you get
++constexpr double Core = 0.3;
++constexpr double LanguageWeight = 0.5;
++constexpr double FrequencyWeight = 0.17;
++// These apply when it is known which words fit the sentence, as logs of their probability
++constexpr double SentenceWeight = 0.35;
++constexpr double SentenceFrequency = 0.12;
++// A real word is only replaced by one that is far likelier here, close to certain, and nearly the same
++constexpr double SwapGain = 6;
++constexpr double SwapCost = 1.0;
++constexpr double SwapLikely = -1;
++// Words that fit may be a little further from what was typed
++constexpr double LimitBonus = 0.8;
++constexpr double BonusLikely = -4.5;
++}
++
++static QStringList lines(const QString &path)
++{
++    QFile file(path);
++    return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts) : QStringList();
++}
++
++Typing::Typing(const QString &dir, const QString &shared, QObject *parent)
++    : QObject(parent)
++    , m_learnedPath(dir + QStringLiteral("/learned.txt"))
++{
++    // word <tab> count <tab> 1 if it may be suggested
++    for (const QString &line : lines(shared + QStringLiteral("/words.txt"))) {
++        const QStringList f = line.split(QLatin1Char('\t'));
++        if (f.size() == 3) {
++            m_words.push_back({f[0].toLower(), f[0], f[1].toDouble(), f[2] == QLatin1String("1")});
++        }
++    }
++    std::sort(m_words.begin(), m_words.end(), [](const Entry &a, const Entry &b) {
++        return a.lower < b.lower;
++    });
++    m_sums.push_back(0);
++    for (size_t i = 0; i < m_words.size(); ++i) {
++        const Entry &e = m_words[i];
++        m_sums.push_back(m_sums.back() + e.count + 0.1);
++        m_maxLog = std::max(m_maxLog, std::log(e.count + 1));
++        m_index.insert(e.lower, i);
++    }
++    // typed <tab> meant
++    for (const QString &line : lines(shared + QStringLiteral("/fixes.txt"))) {
++        const QStringList f = line.split(QLatin1Char('\t'));
++        if (f.size() == 2) {
++            m_fixes.insert(f[0], f[1]);
++        }
++    }
++    loadLearned();
++}
++
++void Typing::loadLearned()
++{
++    const QStringList learned = lines(m_learnedPath);
++    m_learned = QSet<QString>(learned.begin(), learned.end());
++    m_insisted.clear();
++}
++
++bool Typing::isWordChar(QChar c)
++{
++    return c.isLetter() || c == QLatin1Char('\'');
++}
++
++double Typing::weightBetween(const QString &prefix) const
++{
++    const auto less = [](const Entry &e, const QString &p) {
++        return e.lower < p;
++    };
++    const auto from = std::lower_bound(m_words.begin(), m_words.end(), prefix, less);
++    const auto to = std::lower_bound(from, m_words.end(), prefix + QChar(0xffff), less);
++    return m_sums[to - m_words.begin()] - m_sums[from - m_words.begin()];
++}
++
++int Typing::pick(const QVariantList &letters)
++{
++    m_lastTouch.clear();
++    const int n = letters.size() / 3;
++    if (n == 0) {
++        return -1;
++    }
++    const QString prefix = word().toLower();
++    const double total = m_known && !m_literal ? weightBetween(prefix) : 0;
++
++    int best = 0;
++    int core = -1;
++    double bestScore = 1e9;
++    std::vector<double> distance(n);
++    for (int i = 0; i < n; ++i) {
++        const QString letter = letters[i * 3].toString().toLower();
++        const double dx = letters[i * 3 + 1].toDouble();
++        const double dy = letters[i * 3 + 2].toDouble();
++        distance[i] = (dx * dx + dy * dy) / (2 * Spread * Spread);
++        if (std::abs(dx) < Core && std::abs(dy) < Core) {
++            core = i;
++        }
++        double score = distance[i];
++        if (total > 0) {
++            score -= LanguageWeight * std::log(weightBetween(prefix + letter) / total + 0.01);
++        }
++        if (score < bestScore) {
++            bestScore = score;
++            best = i;
++        }
++    }
++    if (core >= 0) {
++        best = core;
++    }
++    for (int i = 0; i < n; ++i) {
++        const QString letter = letters[i * 3].toString().toLower();
++        if (!letter.isEmpty()) {
++            m_lastTouch.insert(letter[0], float(distance[i] - distance[best]));
++        }
++    }
++    return best;
++}
++
++void Typing::setLiteral(bool literal)
++{
++    m_literal = literal;
++}
++
++bool Typing::midWord() const
++{
++    if (m_literal) {
++        return false;
++    }
++    const QString prefix = word().toLower();
++    if (prefix.isEmpty()) {
++        return m_known; // a word is about to start, so a second space is unlikely
++    }
++    if (m_learned.contains(prefix)) {
++        return false;
++    }
++    // How often these letters are a whole word rather than the start of a longer one
++    const double total = weightBetween(prefix);
++    const auto whole = m_index.constFind(prefix);
++    return total > 1 && (whole == m_index.constEnd() || m_words[*whole].count < 0.12 * total);
++}
++
++void Typing::typed(const QString &text)
++{
++    if (text.size() == 1 && isWordChar(text[0]) && (m_known || !m_word.empty())) {
++        m_word.push_back({text[0], m_lastTouch});
++    } else {
++        reset(text.size() > 0 && (text.back().isSpace() || text.back() == QLatin1Char('(') || text.back() == QLatin1Char('"')));
++    }
++    m_lastTouch.clear();
++}
++
++void Typing::backspace()
++{
++    if (!m_word.empty()) {
++        m_word.pop_back();
++    } else {
++        reset(false);
++    }
++}
++
++void Typing::reset(bool atWordStart)
++{
++    m_word.clear();
++    m_known = atWordStart;
++}
++
++QString Typing::word() const
++{
++    QString result;
++    for (const Letter &l : m_word) {
++        result += l.c;
++    }
++    return result;
++}
++
++void Typing::learn(const QString &word)
++{
++    const QString lower = word.toLower();
++    if (lower.isEmpty() || m_learned.contains(lower)) {
++        return;
++    }
++    // Once is often just a slip
++    if (!m_insisted.contains(lower)) {
++        m_insisted.insert(lower);
++        return;
++    }
++    m_learned.insert(lower);
++    QDir().mkpath(QFileInfo(m_learnedPath).path());
++    QFile file(m_learnedPath);
++    if (file.open(QIODevice::Append)) {
++        file.write(lower.toUtf8() + '\n');
++    }
++}
++
++QString Typing::suggestable(const QString &word) const
++{
++    const QString lower = word.toLower();
++    const auto it = m_index.constFind(lower);
++    if (it == m_index.cend() || !m_words[*it].target || (lower.size() == 1 && lower != QLatin1String("a") && lower != QLatin1String("i"))) {
++        return {};
++    }
++    return m_words[*it].shown;
++}
++
++QStringList Typing::completions(int count) const
++{
++    const QString typed = word();
++    const QString prefix = typed.toLower();
++    if (prefix.isEmpty()) {
++        return {};
++    }
++    std::vector<const Entry *> best;
++    auto it = std::lower_bound(m_words.begin(), m_words.end(), prefix, [](const Entry &e, const QString &p) {
++        return e.lower < p;
++    });
++    for (; it != m_words.end() && it->lower.startsWith(prefix); ++it) {
++        if (!it->target || it->lower == prefix || it->count < 2) {
++            continue;
++        }
++        const auto place = std::find_if(best.begin(), best.end(), [&](const Entry *e) {
++            return e->count < it->count;
++        });
++        best.insert(place, &*it);
++        if (int(best.size()) > count) {
++            best.pop_back();
++        }
++    }
++    QStringList result;
++    for (const Entry *e : best) {
++        QString shown = e->shown;
++        if (typed[0].isUpper()) {
++            shown[0] = shown[0].toUpper();
++        }
++        result << shown;
++    }
++    return result;
++}
++
++double Typing::editCost(const QString &target, double limit) const
++{
++    // Damerau-Levenshtein, with substitutions priced by how close the touch was to the other key
++    const int n = m_word.size();
++    const int m = target.size();
++    static thread_local std::vector<double> d;
++    d.assign((n + 1) * (m + 1), 0);
++    const auto at = [m](int i, int j) {
++        return i * (m + 1) + j;
++    };
++    const auto typedAt = [this](int i) {
++        return m_word[i].c.toLower();
++    };
++    const auto missing = [&target](int j) { // a letter of target that was not typed
++        if (target[j] == QLatin1Char('\'')) {
++            return 0.4;
++        }
++        return j > 0 && target[j] == target[j - 1] ? 0.7 : 1.1;
++    };
++    for (int j = 1; j <= m; ++j) {
++        d[at(0, j)] = d[at(0, j - 1)] + missing(j - 1) + (j == 1 ? 0.5 : 0);
++    }
++    for (int i = 1; i <= n; ++i) {
++        const QChar c = typedAt(i - 1);
++        const double extra = i > 1 && c == typedAt(i - 2) ? 0.7 : 1.2;
++        d[at(i, 0)] = d[at(i - 1, 0)] + extra;
++        double rowBest = d[at(i, 0)];
++        for (int j = 1; j <= m; ++j) {
++            const QChar t = target[j - 1];
++            double sub = 0;
++            if (c != t) {
++                const auto near = m_word[i - 1].touch.constFind(t);
++                sub = near == m_word[i - 1].touch.constEnd() ? 2.3 : std::clamp(0.45 + 0.4 * double(*near), 0.45, 2.3);
++                sub += i == 1 && j == 1 ? 0.4 : 0;
++            }
++            double cost = std::min({d[at(i - 1, j - 1)] + sub, d[at(i - 1, j)] + extra, d[at(i, j - 1)] + missing(j - 1)});
++            if (i > 1 && j > 1 && c == target[j - 2] && typedAt(i - 2) == t && c != t) {
++                cost = std::min(cost, d[at(i - 2, j - 2)] + 0.8);
++            }
++            d[at(i, j)] = cost;
++            rowBest = std::min(rowBest, cost);
++        }
++        if (rowBest > limit + 1) {
++            return 1e9;
++        }
++    }
++    return d[at(n, m)];
++}
++
++QString Typing::correction(const QHash<QString, float> &likely) const
++{
++    float least = 0; // stands in for words that aren't among the likely ones
++    for (const float p : likely) {
++        least = std::min(least, p);
++    }
++    const QString typed = word();
++    const QString lower = typed.toLower();
++    if (typed.isEmpty() || m_learned.contains(lower)) {
++        return {};
++    }
++    // Leave names and codes such as iPhone or HDMI alone
++    const bool capital = typed[0].isUpper();
++    for (int i = 1; i < typed.size(); ++i) {
++        if (typed[i].isUpper()) {
++            return {};
++        }
++    }
++    const auto shape = [capital](QString result) {
++        if (capital) {
++            result[0] = result[0].toUpper();
++        }
++        return result;
++    };
++
++    QString result;
++    if (const auto fix = m_fixes.constFind(lower); fix != m_fixes.constEnd()) {
++        result = shape(*fix);
++    } else if (const auto known = m_index.constFind(lower); known != m_index.constEnd()) {
++        result = shape(m_words[*known].shown); // at most adds the capital of a name
++        // A real word, but perhaps not the one meant: "form" for "from"
++        const float own = likely.value(lower, least);
++        double bestScore = 1e9;
++        for (auto it = likely.cbegin(); it != likely.cend() && typed.size() >= 2; ++it) {
++            const auto other = m_index.constFind(it.key());
++            if (*it < SwapLikely || *it - own < SwapGain || other == m_index.cend() || !m_words[*other].target
++                || std::abs(it.key().size() - typed.size()) > 1) {
++                continue;
++            }
++            const double cost = editCost(it.key(), SwapCost);
++            if (cost <= SwapCost && cost - SentenceWeight * *it < bestScore) {
++                bestScore = cost - SentenceWeight * *it;
++                result = shape(m_words[*other].shown);
++            }
++        }
++    } else if (typed.size() >= 3) {
++        const int n = typed.size();
++        const double limit = n == 3 ? 1.15 : n == 4 ? 1.4 : n <= 6 ? 2.0 : 2.6;
++        double bestScore = 1e9;
++        for (const Entry &e : m_words) {
++            if (!e.target || std::abs(e.lower.size() - n) > 2) {
++                continue;
++            }
++            double frequency = (likely.isEmpty() ? FrequencyWeight : SentenceFrequency) * (m_maxLog - std::log(e.count + 1));
++            double allowed = limit;
++            if (!likely.isEmpty()) {
++                const auto fits = likely.constFind(e.lower);
++                frequency -= SentenceWeight * (fits == likely.cend() ? least : *fits);
++                allowed += fits != likely.cend() && *fits > BonusLikely ? LimitBonus : 0;
++            }
++            if (frequency >= bestScore) {
++                continue;
++            }
++            const double cost = editCost(e.lower, allowed);
++            if (cost <= allowed && cost + frequency < bestScore) {
++                bestScore = cost + frequency;
++                result = shape(e.shown);
++            }
++        }
++    }
++    return result == typed ? QString() : result;
++}
++
++#include "moc_typing.cpp"
+diff --git a/src/typing.h b/src/typing.h
+new file mode 100644
+index 0000000..e5afa09
+--- /dev/null
++++ b/src/typing.h
+@@ -0,0 +1,87 @@
++/*
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only
++*/
++#pragma once
++
++#include <QHash>
++#include <QObject>
++#include <QSet>
++#include <QStringList>
++#include <QVariantList>
++
++#include <vector>
++
++/**
++ * Word model shared by key picking (which key did this touch mean?) and autocorrect.
++ */
++class Typing : public QObject
++{
++    Q_OBJECT
++
++public:
++    /// @p dir holds the user's own files, @p shared the ones that come with the keyboard.
++    explicit Typing(const QString &dir, const QString &shared, QObject *parent = nullptr);
++
++    /**
++     * Picks the intended letter for a touch. @p letters holds the nearby keys as a flat list of
++     * character, dx, dy; the offsets run from the key's centre to the touch, in key sizes.
++     * Returns the index of the chosen key.
++     */
++    Q_INVOKABLE int pick(const QVariantList &letters);
++
++    /// Whether the letters so far are most likely part of a longer word, so a space is unlikely.
++    Q_INVOKABLE bool midWord() const;
++
++    void typed(const QString &text);
++    void backspace();
++    /// Reads the learned words again, after the settings page has changed them.
++    void loadLearned();
++    /// Takes touches as they are, without guessing at words. For terminals.
++    void setLiteral(bool literal);
++    /// Forgets the current word. @p atWordStart: whether the next letter is known to begin a word.
++    void reset(bool atWordStart);
++
++    QString word() const;
++    /**
++     * The replacement for the current word, or a null string to leave it alone.
++     * @p likely holds the words that fit the sentence here, lower case, with the log of their
++     * probability. If empty, only general word frequency counts.
++     */
++    QString correction(const QHash<QString, float> &likely = {}) const;
++    /// The most likely words that start with the current one.
++    QStringList completions(int count) const;
++    /// How to write @p word if it is one that may be suggested, or a null string.
++    QString suggestable(const QString &word) const;
++    /// The user insisted on this spelling. The second time, it is never corrected again.
++    void learn(const QString &word);
++
++    static bool isWordChar(QChar c);
++
++private:
++    struct Entry {
++        QString lower;
++        QString shown;
++        double count;
++        bool target;
++    };
++    struct Letter {
++        QChar c;
++        QHash<QChar, float> touch; // cost of having meant another key
++    };
++
++    double weightBetween(const QString &prefix) const;
++    double editCost(const QString &target, double limit) const;
++
++    std::vector<Entry> m_words; // sorted by lower
++    std::vector<double> m_sums;
++    QHash<QString, int> m_index;
++    QHash<QString, QString> m_fixes;
++    QSet<QString> m_learned;
++    QSet<QString> m_insisted;
++    QString m_learnedPath;
++    std::vector<Letter> m_word;
++    QHash<QChar, float> m_lastTouch;
++    bool m_known = true;
++    bool m_literal = false;
++    double m_maxLog = 0;
++};

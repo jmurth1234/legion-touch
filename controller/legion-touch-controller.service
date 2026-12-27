@@ -1,0 +1,14 @@
+[Unit]
+Description=Give the Legion Go controller to games, and use it as a pointer elsewhere in Plasma
+PartOf=plasma-workspace.target
+After=plasma-workspace.target
+ConditionPathExists=/usr/share/steamos-manager/devices/legion-go-series.toml
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python -Bu /usr/lib/legion-touch/controller/plasma.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=plasma-workspace.target

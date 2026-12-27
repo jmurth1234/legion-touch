@@ -1,0 +1,11 @@
+{
+    "KPlugin": {
+        "Description": "Suggestions, corrections and learned words",
+        "Icon": "input-keyboard-virtual",
+        "License": "GPL-2.0-or-later",
+        "Name": "Touch Keyboard"
+    },
+    "X-KDE-Keywords": "onscreen,osk,virtual keyboard,keyboard,touch,autocorrect,prediction,suggestions,learned words",
+    "X-KDE-System-Settings-Parent-Category": "keyboard",
+    "X-KDE-Weight": 40
+}

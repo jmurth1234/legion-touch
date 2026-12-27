@@ -1,0 +1,48 @@
+version: 1
+kind: DeviceProfile
+name: Legion Go GNOME Desktop
+description: Pointer and keyboard navigation for GNOME
+mapping:
+  - name: Pointer
+    source_event: {gamepad: {axis: {name: RightStick}}}
+    target_events: [{mouse: {motion: {speed_pps: 1200}}}]
+  # GNOME recognizes taps on the touch stream. The Go also synthesizes a press.
+  - name: Let GNOME handle trackpad taps
+    source_event: {touchpad: {name: RightPad, touch: {button: Press}}}
+    target_events: []
+  - name: Left click
+    source_event: {gamepad: {trigger: {name: RightTrigger, deadzone: 0.2}}}
+    target_events: [{mouse: {button: Left}}]
+  - name: Right click
+    source_event: {gamepad: {trigger: {name: LeftTrigger, deadzone: 0.2}}}
+    target_events: [{mouse: {button: Right}}]
+  - name: Activate
+    source_event: {gamepad: {button: South}}
+    target_events: [{keyboard: KeyEnter}]
+  - name: Cancel
+    source_event: {gamepad: {button: East}}
+    target_events: [{keyboard: KeyEsc}]
+  - name: Next control
+    source_event: {gamepad: {button: West}}
+    target_events: [{keyboard: KeyTab}]
+  - name: Activities
+    source_event: {gamepad: {button: North}}
+    target_events: [{keyboard: KeyLeftMeta}]
+  - name: Up
+    source_event: {gamepad: {button: DPadUp}}
+    target_events: [{keyboard: KeyUp}]
+  - name: Down
+    source_event: {gamepad: {button: DPadDown}}
+    target_events: [{keyboard: KeyDown}]
+  - name: Left
+    source_event: {gamepad: {button: DPadLeft}}
+    target_events: [{keyboard: KeyLeft}]
+  - name: Right
+    source_event: {gamepad: {button: DPadRight}}
+    target_events: [{keyboard: KeyRight}]
+  - name: Page up
+    source_event: {gamepad: {button: LeftBumper}}
+    target_events: [{keyboard: KeyPageUp}]
+  - name: Page down
+    source_event: {gamepad: {button: RightBumper}}
+    target_events: [{keyboard: KeyPageDown}]

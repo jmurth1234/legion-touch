@@ -1,0 +1,13 @@
+{
+    "KPackageStructure": "KWin/Script",
+    "KPlugin": {
+        "Description": "Handheld window rules: maximize on the built-in screen, keep typing visible above the on-screen keyboard",
+        "EnabledByDefault": false,
+        "Id": "legion-windows",
+        "License": "GPL-2.0-or-later",
+        "Name": "Legion Go Windows",
+        "Version": "0.1"
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}
