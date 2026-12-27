@@ -76,10 +76,10 @@ Typing::Typing(const QString &dir, const QString &shared, QObject *parent)
         const auto differs = std::mismatch(e.lower.cbegin(), e.lower.cend(), before.cbegin(), before.cend()).first;
         m_steps.push_back({quint8(differs - e.lower.cbegin()), quint8(e.target ? e.lower.size() : 0)});
     }
-    // typed <tab> meant
-    for (const QString &line : lines(shared + QStringLiteral("/fixes.txt"))) {
+    // typed <tab> meant. The first file is written by hand, and wins.
+    for (const QString &line : lines(shared + QStringLiteral("/fixes.txt")) + lines(shared + QStringLiteral("/misspellings.txt"))) {
         const QStringList f = line.split(QLatin1Char('\t'));
-        if (f.size() == 2) {
+        if (f.size() == 2 && !m_fixes.contains(f[0])) {
             m_fixes.insert(f[0], f[1]);
         }
     }

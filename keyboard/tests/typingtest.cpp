@@ -84,7 +84,7 @@ private Q_SLOTS:
         for (const QString &word : u"sudo distro distros flatpak systemd json yaml readme tmux async bool pacman Radeon Starmer Keir Waitrose Monzo "
                                    "Lidl Sainsbury Priya Farage houmous biryani paneer doner gyoza café naïve résumé touché "
                                    "Konsole KWrite konsole kwrite kpat protonup 'hello' 'the dogs' parents' students' 'cause recognize organized prizes seized sizes will polish bday vid vids probs defo ick Theo Evie Tilly Calum Reece theo mb eu js xs nan eco tomorrow's yesterday's tonight's Steam's Isla's Conor's sooo nooo loool lolll heyyy brrr coool byeee longgg colored honor mold savior "
-                                   "untrusted unbanned unmedicated unmute deregister debloated disinvited exboyfriend cohosted reremembered nondairy upvoted ebike "
+                                   "untrusted unbanned unmedicated unmute deregister debloated disinvited exboyfriend cohosted reremembered nondairy upvoted ebike rewatch upscaled untag Worthing Healy Milner "
                                    "cunt fuck shit rape wanker Hitler"_s.split(u' ')) {
             QTest::newRow(qPrintable(word)) << word << QString();
         }

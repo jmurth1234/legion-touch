@@ -1,4 +1,4 @@
-words.txt is made by make-words.py from two sources. Both are listed here with their notices.
+words.txt and misspellings.txt are made by make-words.py from three sources. All are listed here with their notices.
 
 1. The words come from the en_GB-large and en_US hunspell dictionaries, which are made from SCOWL. Their notice is below.
 
@@ -15,6 +15,12 @@ words.txt is made by make-words.py from two sources. Both are listed here with t
    - The SUBTLEX word lists by Marc Brysbaert et al., which are freely available from
      http://crr.ugent.be/programs-data/subtitle-frequencies
    - Counts of words on Twitter and Reddit
+
+3. misspellings.txt comes from dictionary.txt of codespell 2.4.3, https://github.com/codespell-project/codespell.
+   That file is a derivative work of English Wikipedia, and is released under the Creative Commons
+   Attribution-ShareAlike 3.0 licence, https://creativecommons.org/licenses/by-sa/3.0/. Only misspellings with
+   one meaning were kept, and only where the keyboard may suggest that word. misspellings.txt stays under the
+   same licence. words.txt leaves out the misspellings that dictionary.txt has.
 
 ------------------------------------------------------------------------
 

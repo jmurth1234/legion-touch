@@ -1,59 +1,59 @@
-# Words that the dictionaries lack and that a correction would spoil: names, brands, food and terms.
-# The keyboard accepts these as they are, but does not suggest them. make-words.py finds most such words by itself,
-# as words in wide use that look like no commoner word. Those here do look like one, or are less used:
-# "json" is close to "son", and "sudo" to "udo". One group on each line, in lower case.
+# Real words that make-words.py does not find by itself, and that a correction would spoil: names, brands, food and terms.
+# The keyboard accepts these as they are, but does not suggest them. They look like a much commoner word ("json" and
+# "son"), are too new or too rare for wordfreq, or are a misspelling to codespell ("worthing"). make-words.py names the
+# ones here that are not needed. In lower case.
 
 # Computers
-conf calc libs href apk saas oem rfid rpgs exe iot ecommerce cpp dsp crm psp
+calc apk saas exe iot cpp
 konsole kwrite kpat protonup krunner kdeconnect gwenview okular krdc ksnip kcalc plasmashell krusader yakuake
-json yaml toml postgres nginx kubernetes podman kubectl async bool enum uint
-libre systemd systemctl journalctl makepkg paru aur flatpak flathub snapd appimage dnf dpkg distros dotfiles readme
-tmux nvim neovim zsh awk sed cron crontab chmod chown mkdir rsync scp sshd wget gitlab gitignore
-localhost dns vlan tcp udp imap uri uuid utf cors csrf oauth jwt tls ssl sdk
-vulkan xorg pipewire pulseaudio alsa btrfs luks initramfs dkms uefi nvme sata pcie ddr
-oled ips hdr sdr vrr freesync ppi rgb usbc gpus apu vram sram ssds hdds lte
-jquery webpack npm nodejs deno pytest numpy scipy cuda rustc golang llvm cmake qml
-stdin stdout stderr param params args kwargs configs init src tmp dev env impl backend changelog
-lutris gamescope mangohud decky emudeck steamdeck retroarch ryujinx rog msi asus
-librewolf bluesky lemmy figma krita inkscape kdenlive vlc
-ollama nas nfs zfs rebase stdlib ipados
+json toml podman kubectl bool uint
+systemd systemctl journalctl makepkg paru aur flatpak flathub snapd appimage dnf dotfiles
+nvim neovim zsh awk sed cron chown mkdir sshd wget gitignore
+vlan tcp udp imap cors oauth jwt
+pipewire pulseaudio alsa luks initramfs dkms nvme sata ddr
+oled ips hdr sdr vrr usbc apu vram sram hdds lte
+npm deno pytest rustc cmake qml
+stdin args kwargs configs init tmp env
+lutris gamescope mangohud decky emudeck steamdeck retroarch ryujinx rog
+librewolf kdenlive
+ollama nas zfs stdlib ipados
 
 # Shops, brands and services
-spacex icloud iphones ipads banksy grindr wikimedia asics infiniti legos
-lidl aldi sainsburys morrisons ocado greggs nando nandos primark superdrug wickes screwfix halfords currys
-monzo revolut klarna lloyds venmo etsy vinted depop zoopla deliveroo justeat ubers lyft
+primark
+revolut vinted depop justeat ubers lyft
 iplayer plex
-htc vimeo duolingo trivago tfl lner gwr
+vimeo lner
 
 # Food and drink
-houmous doner gyoza daal dosa raita jalfrezi
-katsu bao banh laksa gochujang shawarma halloumi
-nduja burrata matcha aperol
-vimto irn bru pimms ribena
+houmous doner daal jalfrezi
+bao banh
+nduja matcha
+irn
 
 # People and places
-nicky manny alexa abi jonny salah gabe davey dani iain conor miley
-starmer keir farage sunak badenoch kemi streeting zelensky merz
-imran anya aoife saoirse ciara cian eoin oisin caoimhe ffion cerys iolo
-euan isla chidi nneka jing xin yan ying haruto
-kiara simona vishal rohan deepa kavya tomasz kasia ewa mila luca
-odesa
-aarav ailsa aisling alannah albie aleena amina ania ayaan ayla bea bethan bilal bronwen bryn calum carys cath
-cillian colm daniella darcey dayna dewi dilys eamon edie elissa elly elodie everly evie fionn fleur georgie
-gia gita glenys grainne hafsa hailey hana heike inga ivor iwan jaden jaxon jenn jenni jens jilly kath kian
-kiran kobi kourtney laurens lia lilah lili linh lise liv lowri lyla maddy mairead manish marcin marek mariah
-mariam marnie mateo mateusz matteo mei michaela michal mikel mikey milly minh morag neve nia nicki nico nige
-noor norah nuno orla pawel pilar rafe raya reece remi remy rhian romain romy ronan rui sami seb
-seren steph teagan theo thom tiana tillie tilly vish viv wes yara yash yasmine zac zadie zain
+worthing wapping ilkley tennant creedence
+manny gabe
+sunak kemi streeting merz
+anya cian eoin caoimhe iolo
+jing xin yan
+deepa kasia ewa
+ania bea bilal carys cath
+colm edie everly georgie
+hana iwan jaxon jilly kian
+lia linh lise liv lowri marcin marek
+matteo mei michaela michal minh morag neve nige
+noor norah pawel rafe romy rui sami seb
+seren theo thom vish viv wes yash zain
 
 # Chat and everyday life
-earnt doth hath shalt priori downton reposted reposting okey hallo bruv thot whoo ded
-txt erm eww hmmmm mmmm uhhh cmon ima imma dawg yeh lil tbf collab repost snuck esports bmx
-lovin sayin runnin playin movin livin tellin waitin walkin sittin hangin givin killin darlin makin
-bday vid vids probs defo deffo deets convos omw padel ick heya hbu cya perf
-ozempic ucas dvla dwp btc
-yolo fomo ftw iykyk sksk rizz skibidi yeet goated stans finna zoomer zoomers uwu owo kpop isekai
-tonite shoulda coulda woulda oughta doin goin nothin somethin talkin gettin comin lookin workin tryin thinkin feelin
-dnd ttrpg speedrun speedrunner roguelike roguelikes metroidvania soulslike permadeath nerfed moba jrpg jrpgs dlcs
-unban unbans unbanning unmute unmutes unmuted unmuting repin repins repinned debloat debloated debloating rebased rebasing unlist
-upsell agender aromantic ebike ebikes epaper escooter escooters unsend carless regift empath undertale
+raison combatting trippin todo
+earnt doth priori reposted okey hallo thot whoo ded
+erm yeh bmx
+runnin playin movin livin waitin walkin sittin hangin givin killin makin
+bday vid vids omw padel ick heya hbu cya perf
+ozempic
+ftw iykyk sksk skibidi yeet goated stans owo
+shoulda coulda woulda doin goin nothin somethin talkin gettin comin lookin workin tryin thinkin
+dnd soulslike jrpg dlcs
+unban unbans unbanning unmutes unmuting repins repinned debloat debloated debloating unlist
+agender aromantic ebike ebikes epaper escooter escooters unsend regift

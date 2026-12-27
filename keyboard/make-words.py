@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Build words.txt for the keyboard: each word, how common it is, and whether it may be suggested:
-0 never, 1 always, 2 if swear words are not blocked, 3 if slurs are not blocked either.
+"""Build the two big lists of the keyboard from lists that others maintain. The same versions always give the same files.
 
-The words come from the SCOWL dictionaries for hunspell, and how common they are from wordfreq,
-which counts books, subtitles, news and web pages. The same versions always give the same file:
+words.txt has each word, how common it is, and whether it may be suggested:
+0 never, 1 always, 2 if swear words are not blocked, 3 if slurs are not blocked either.
+The words come from the SCOWL dictionaries for hunspell and from wordfreq, which counts books, subtitles, news and web
+pages. No dictionary has words such as "unmute", so the words that people use count too, if they do not look like typos.
+
+misspellings.txt has the known misspellings from codespell that are not words, and what they should be.
+
+The other lists here are written by hand. They only have what these sources lack or get wrong:
 
     pacman -S hunspell hunspell-en_gb hunspell-en_us    # 2026.02.25
-    pip install wordfreq==3.1.1
-    ./make-words.py words.txt
+    pip install wordfreq==3.1.1 codespell==2.4.3
+    ./make-words.py
 """
 from pathlib import Path
 import re
 from string import ascii_lowercase
 import subprocess
-import sys
 import tempfile
 
 DICTIONARIES = Path("/usr/share/hunspell")
 SCALE = 4_000_000  # uses in this many words of text
 COMMON = 2         # a suggestion must be at least this common, or typos turn into words that few people know
-IN_USE = 0.8       # words outside the dictionaries that are at least this common are taken as correct,
-LIKE_A_TYPO = 8    # unless one letter makes them a word that is this many times as common
+IN_USE = 0.1       # words outside the dictionaries that are at least this common are taken as correct,
+LIKE_A_TYPO = 100  # unless one letter makes them a word that is this many times as common, or codespell has them
 NEVER, SWEARING, SLUR = 0, 2, 3  # whether a word may be suggested; the others are True or False
 SLANG_COUNT = 60   # slang counts as at least this common
 WORD = re.compile(r"[A-Za-z]+(?:'[a-z]+)?")
@@ -84,6 +88,14 @@ def mistakes():
     return {mistake for mistake, fixed in lines if mistake != fixed.lower()}
 
 
+def misspellings():
+    """The misspellings that codespell knows, with what each one can mean."""
+    from codespell_lib import __file__ as package
+    lines = Path(package).with_name("data").joinpath("dictionary.txt").read_text().splitlines()
+    pairs = (line.split("->") for line in lines)
+    return {typo: [fix.strip() for fix in fixes.split(",") if fix.strip()] for typo, fixes in pairs}
+
+
 def one_letter_away(word):
     """Everything that a missed, added, wrong or swapped letter can make of a word."""
     for start, end in ((word[:i], word[i:]) for i in range(len(word) + 1)):
@@ -94,9 +106,9 @@ def one_letter_away(word):
             yield start + letter + end[1:]
 
 
-def used_elsewhere(words, frequencies):
+def used_elsewhere(words, frequencies, misspelt):
     """Names and terms that people use and the dictionaries lack, without the usual typos."""
-    corrected = mistakes()
+    corrected = mistakes() | misspelt.keys()
 
     def is_typo(word, n):
         return word in corrected or any(words.get(other, ("", 0))[1] >= LIKE_A_TYPO * n for other in one_letter_away(word))
@@ -169,7 +181,17 @@ def mark_kinds(words, slurs, swearing):
         words[word] = (word, n, kinds[word] if may_suggest(word, n) else NEVER)
 
 
-def build(frequencies):
+def sure_fixes(words, misspelt):
+    """The misspellings with only one meaning, if the keyboard may suggest that."""
+    def offered(word):
+        return words.get(word.lower(), ("", 0, False))[2] == 1
+
+    done = mistakes()
+    return {typo: fixes[0] for typo, fixes in misspelt.items()
+            if len(fixes) == 1 and WORD.fullmatch(typo) and typo not in words and typo not in done and all(map(offered, fixes[0].split()))}
+
+
+def build(frequencies, misspelt):
     def count(word):
         return round(frequencies.get(word, 0) * SCALE)
 
@@ -198,19 +220,26 @@ def build(frequencies):
     for word in SLANG:
         form, n, suggest = result.get(word, (word, 0, False))
         result[word] = (word, max(n, SLANG_COUNT), suggest)
-    for word in used_elsewhere(result, frequencies) | listed("known-words.txt") | swearing | slurs:
+    found = used_elsewhere(result, frequencies, misspelt)
+    known = listed("known-words.txt")
+    if needless := sorted(known & (result.keys() | found)):
+        print("known-words.txt does not need:", *needless)
+    for word in found | known | swearing | slurs:
         result.setdefault(word, (word, count(word), False))
     mark_kinds(result, slurs, swearing)
     return [result[word] for word in sorted(result)]
 
 
-def main(out):
+def main():
     from wordfreq import get_frequency_dict
-    frequencies = get_frequency_dict("en", wordlist="large")
-    words = build(frequencies)
-    Path(out).write_text("".join(f"{form}\t{n}\t{int(suggest)}\n" for form, n, suggest in words))
-    print(len(words), "words,", sum(suggest == 1 for _, _, suggest in words), "may be suggested")
+    here = Path(__file__).parent
+    misspelt = misspellings()
+    words = build(get_frequency_dict("en", wordlist="large"), misspelt)
+    fixes = sure_fixes({form.lower(): (form, n, suggest) for form, n, suggest in words}, misspelt)
+    (here / "words.txt").write_text("".join(f"{form}\t{n}\t{int(suggest)}\n" for form, n, suggest in words))
+    (here / "misspellings.txt").write_text("".join(f"{typo}\t{fix}\n" for typo, fix in sorted(fixes.items())))
+    print(len(words), "words,", sum(suggest == 1 for _, _, suggest in words), "may be suggested,", len(fixes), "misspellings")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main()

@@ -11,7 +11,7 @@ pkgrel=4
 pkgdesc="Touch desktop for the Legion Go on Plasma"
 arch=(x86_64)
 url="https://github.com/jmurth1234/legion-touch"
-license=(GPL-3.0-only GPL-2.0-or-later LGPL-2.1-only CC-BY-SA-4.0 LicenseRef-SCOWL Unicode-3.0)
+license=(GPL-3.0-only GPL-2.0-or-later LGPL-2.1-only CC-BY-SA-3.0 CC-BY-SA-4.0 LicenseRef-SCOWL Unicode-3.0)
 depends=(plasma-keyboard plasma-workspace plasma-desktop kwin qt6-virtualkeyboard kirigami-addons kcmutils curl libnotify
          python-dbus python-gobject python-psutil python-yaml)
 makedepends=(git cmake extra-cmake-modules wayland-protocols)
@@ -79,7 +79,7 @@ package() {
     _link_except $layouts/fallback "$lib/layouts/fallback" main.qml symbols.qml
     install -m644 "$k/layouts/"*.qml "$lib/layouts/fallback/"
 
-    install -Dm644 -t "$share/legion-touch/keyboard" "$k/"{words,fixes,emoji}.txt
+    install -Dm644 -t "$share/legion-touch/keyboard" "$k/"{words,misspellings,fixes,emoji}.txt
     install -Dm755 -t "$pkgdir/usr/bin" "$k/legion-touch-prediction" "$startdir/setup/legion-touch-setup"
     install -Dm644 "$startdir/setup/layout.js" "$share/legion-touch/layout.js"
     install -Dm644 -t "$share/applications" "$k/legion-touch-keyboard.desktop"

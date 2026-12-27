@@ -38,7 +38,7 @@ Two parts need more packages. Install them first, or run `legion-touch-setup` ag
 
 ## Typing
 
-Correction and suggestions work in English only. Most search and name boxes are corrected too, because apps do not reliably say which ones should not be. A space, Return, or punctuation other than a hyphen or slash corrects the word. Backspace undoes that right after a space or punctuation, but not after Return.
+Correction and suggestions work in English only. Most search and name boxes are corrected too, because apps do not reliably say which ones should not be. A space, Return, or punctuation other than a hyphen or slash corrects the word. Backspace undoes that right after a space or punctuation, but not after Return. A word that the keyboard does not know can turn into a similar one. If you undo that twice, the keyboard learns your word.
 
 The layout is British English. The word list puts British spelling first ("realise" before "realize"). It accepts American spelling such as "color", but does not suggest most of it. Some, such as "sulfur" and "analog", are in the British dictionary too, so the keyboard suggests them.
 
@@ -108,6 +108,6 @@ keyboard/tests/compositor-tests.sh
 
 GPL-3.0-only, see [LICENSE](LICENSE), except for files that name another licence at the top. The Plasma widgets, KWin script and settings page are GPL-2.0-or-later.
 
-The keyboard is based on work by the KDE community and The Qt Company. `words.txt` combines the SCOWL dictionaries with word counts from [wordfreq](https://github.com/rspeer/wordfreq), which are CC BY-SA 4.0. The notices are in [words-copyright.txt](keyboard/words-copyright.txt), and `make-words.py` makes the file again. `emoji.txt` lists the emoji of Unicode's `emoji-test.txt` 17.0, without skin tones, see [emoji-copyright.txt](keyboard/emoji-copyright.txt). `desktop.jpg` shows the Plasma wallpaper [Hanabi](https://invent.kde.org/plasma/breeze/-/tree/v6.8.4/wallpapers/Next) by Krystian Zajdel, and is under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+The keyboard is based on work by the KDE community and The Qt Company. `words.txt` combines the SCOWL dictionaries with word counts from [wordfreq](https://github.com/rspeer/wordfreq), which are CC BY-SA 4.0. `misspellings.txt` comes from [codespell](https://github.com/codespell-project/codespell), and is CC BY-SA 3.0. The notices are in [words-copyright.txt](keyboard/words-copyright.txt), and `make-words.py` makes both files again. `emoji.txt` lists the emoji of Unicode's `emoji-test.txt` 17.0, without skin tones, see [emoji-copyright.txt](keyboard/emoji-copyright.txt). `desktop.jpg` shows the Plasma wallpaper [Hanabi](https://invent.kde.org/plasma/breeze/-/tree/v6.8.4/wallpapers/Next) by Krystian Zajdel, and is under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 Not affiliated with Lenovo, KDE or Apple.
