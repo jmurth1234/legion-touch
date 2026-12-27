@@ -1,0 +1,4 @@
+post_remove() {
+    echo "If you did not run legion-touch-setup --undo before this, your panels and keyboard setting still point at files"
+    echo "that are gone. Install legion-touch again, run legion-touch-setup --undo, and then remove it."
+}
