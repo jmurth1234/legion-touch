@@ -1,0 +1,24 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Starts the touch keyboard, or Plasma's own if Qt or Plasma has changed since this one was built, or it fails to start.
+# It has the name of Plasma's keyboard so that the login screen can find it.
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+qml=/usr/lib/qt6/qml
+now=$(basename "$(readlink -f /usr/lib/libQt6Gui.so.6)") now+=" $(basename "$(readlink -f /usr/lib/libQt6VirtualKeyboard.so.6)")"
+now+=" $(cat $qml/org/kde/plasma/keyboard/lib/kde-qmlmodule.version 2>/dev/null)"
+[ "$1" = --versions ] && { echo "$now"; exit; }
+unset QT_IM_MODULES QT_IM_MODULE
+failed=${XDG_RUNTIME_DIR:-/nonexistent}/legion-touch-failed
+installed=$(stat -c %Z "$root/built-for" 2>/dev/null) # a new install gets a new chance
+if [ "$now" = "$(cat "$root/built-for" 2>/dev/null)" ] && [ "$(cat "$failed" 2>/dev/null)" != "$installed" ]; then
+    QML_IMPORT_PATH=$root/qml LEGION_KEYBOARD_LAYOUTS=$root/layouts setpriv --pdeathsig TERM "$root/libexec/plasma-keyboard" "$@"
+    status=$?
+    [ $status = 0 ] && exit
+    [ $SECONDS -lt 10 ] && echo "$installed" > "$failed"
+    # KWin only starts a keyboard again if it crashed, and gives each start its own connection
+    kill -ABRT $$
+fi
+echo "legion-touch: the touch keyboard doesn't start with these versions of Qt and Plasma, so Plasma's own is in use. Run git pull and makepkg -Csfi in the legion-touch folder, then log out and in." >&2
+command -v notify-send >/dev/null && [ "$XDG_SESSION_CLASS" = user ] &&
+    notify-send -a "Touch Keyboard" "The standard keyboard is in use" "The touch keyboard did not start, probably after an update to Plasma or Qt. To get it back, run git pull and makepkg -Csfi in the legion-touch folder, then log out and in." &
+exec /usr/bin/plasma-keyboard "$@"

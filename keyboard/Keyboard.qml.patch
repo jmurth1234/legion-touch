@@ -1,0 +1,125 @@
+--- /usr/lib/qt6/qml/QtQuick/VirtualKeyboard/Components/Keyboard.qml	2026-11-25 09:22:21.000000000 +0000
++++ src/new/Keyboard.qml	2026-12-27 11:37:59.619717070 +0000
+@@ -568,6 +568,8 @@
+         interval: 500
+         onTriggered: {
+             if (keyboardInputArea.pressed && activeTouchPoint && !alternativeKeys.active && !keyboardInputArea.dragSymbolMode && !functionPopupList.active) {
++                if (!keyboardInputArea.slidAway())
++                    return
+                 var key = keyboardInputArea.keyOnPoint(activeTouchPoint.x, activeTouchPoint.y)
+                 if (key !== keyboard.activeKey) {
+                     InputContext.inputEngine.virtualKeyCancel()
+@@ -1011,6 +1013,68 @@
+                         }
+                         return null
+                     }
++                    // Like phone keyboards: every touch gives a key, and one between two letters
++                    // goes to the letter that fits the word being typed.
++                    function touchedKey(px, py) {
++                        const usable = key => key && key.enabled && key.visible && key.width > 0
++                                && key.keyType !== QtVirtualKeyboard.KeyType.FillerKey
++                        const isLetter = key => key.text.length === 1 && key.text.toLowerCase() !== key.text.toUpperCase()
++                        const hit = keyOnPoint(px, py)
++                        const guess = typeof legionTyping !== "undefined"
++                        // Low taps on the bottom letters land on the top of the space bar
++                        const lowTap = guess && usable(hit) && hit.key === Qt.Key_Space && legionTyping.midWord()
++                                && hit.mapFromItem(keyboardInputArea, px, py).y < 0.25 * hit.height
++                        if (usable(hit) && !isLetter(hit) && !lowTap)
++                            return hit
++                        const keys = []
++                        const collect = item => {
++                            for (const child of item.children) {
++                                if (child.key === undefined)
++                                    collect(child)
++                                else if (usable(child) && !(lowTap && !isLetter(child)))
++                                    keys.push(child)
++                            }
++                        }
++                        collect(keyboardLayoutLoader)
++                        let nearest = null, nearestGap = Infinity
++                        const letters = [], near = []
++                        for (const key of keys) {
++                            const p = key.mapFromItem(keyboardInputArea, px, py)
++                            // Stay in the row that was touched where possible
++                            const gap = Math.hypot(Math.max(-p.x, 0, p.x - key.width), 3 * Math.max(-p.y, 0, p.y - key.height))
++                            if (gap < nearestGap) {
++                                nearest = key
++                                nearestGap = gap
++                            }
++                            const dx = p.x / key.width - 0.5, dy = p.y / key.height - 0.5
++                            if (isLetter(key) && Math.hypot(dx, dy) < 1.6) {
++                                letters.push(key)
++                                near.push(key.text, dx, dy)
++                            }
++                        }
++                        if (!nearest || !isLetter(nearest) || !guess)
++                            return nearest
++                        return letters[legionTyping.pick(near)] ?? nearest
++                    }
++                    property point pressPoint
++                    // Pull a key most of its height straight down for the small symbol on it
++                    function flicked() {
++                        return pulledDown() && activeTouchPoint.y - pressPoint.y > 0.8 * initialKey.height
++                    }
++                    function pulledDown() {
++                        if (!initialKey || !activeTouchPoint || !initialKey.smallTextVisible || initialKey.smallText.length !== 1)
++                            return false
++                        const dx = Math.abs(activeTouchPoint.x - pressPoint.x), dy = activeTouchPoint.y - pressPoint.y
++                        return dy > 0 && dy < 1.9 * initialKey.height && dy > 2 * dx
++                    }
++                    // Fingers roll while tapping; only a clear slide moves to another key
++                    function slidAway() {
++                        if (pulledDown())
++                            return false // a pull too short for the symbol still types the letter
++                        return !initialKey || !activeTouchPoint
++                                || Math.hypot(activeTouchPoint.x - pressPoint.x, activeTouchPoint.y - pressPoint.y)
++                                   > 0.7 * Math.min(initialKey.width, initialKey.height)
++                    }
+                     function hitInitialKey(x, y, margin) {
+                         if (!initialKey)
+                             return false
+@@ -1033,6 +1097,10 @@
+                             alternativeKeys.clicked()
+                         } else if (functionPopupList.active) {
+                             functionPopupList.clicked()
++                        } else if (keyboard.activeKey === initialKey && flicked()) {
++                            const symbol = initialKey.smallText
++                            InputContext.inputEngine.virtualKeyCancel()
++                            InputContext.inputEngine.virtualKeyClick(Qt.Key_unknown, symbol, 0)
+                         } else if (keyboard.activeKey) {
+                             release(keyboard.activeKey)
+                         }
+@@ -1159,7 +1227,8 @@
+                             if (containsPoint(touchPoints, activeTouchPoint))
+                                 releaseActiveKey();
+ 
+-                            initialKey = keyOnPoint(touchPoints[i].x, touchPoints[i].y)
++                            initialKey = touchedKey(touchPoints[i].x, touchPoints[i].y)
++                            pressPoint = Qt.point(touchPoints[i].x, touchPoints[i].y)
+                             if (!initialKey)
+                                 continue
+                             activeTouchPoint = touchPoints[i]
+@@ -1186,16 +1255,13 @@
+                             activeKey.update(activeTouchPoint.x, activeTouchPoint.y)
+                         } else {
+                             var key = null
+-                            if (releaseInaccuracyTimer.running) {
+-                                if (hitInitialKey(activeTouchPoint.x, activeTouchPoint.y, releaseMargin)) {
+-                                    key = initialKey
+-                                } else if (initialKey) {
+-                                    releaseInaccuracyTimer.stop()
+-                                    initialKey = null
+-                                }
+-                            }
+-                            if (key === null) {
+-                                key = keyOnPoint(activeTouchPoint.x, activeTouchPoint.y)
++                            if (!slidAway()) {
++                                key = initialKey
++                            } else {
++                                releaseInaccuracyTimer.stop()
++                                initialKey = null
++                                // Sliding off the keys keeps the last one instead of losing the press
++                                key = keyOnPoint(activeTouchPoint.x, activeTouchPoint.y) || keyboard.activeKey
+                             }
+                             if (key !== keyboard.activeKey) {
+                                 InputContext.inputEngine.virtualKeyCancel()

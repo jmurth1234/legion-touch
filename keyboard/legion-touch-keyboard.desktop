@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Legion Touch Keyboard
+Exec=/usr/lib/legion-touch/bin/plasma-keyboard
+Type=Application
+X-KDE-Wayland-VirtualKeyboard=true
+Icon=input-keyboard-virtual
+NoDisplay=true

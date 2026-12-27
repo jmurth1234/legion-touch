@@ -1,0 +1,7 @@
+# Made by makepkg
+/src/
+/pkg/
+/plasma-keyboard/
+*.pkg.tar.zst
+__pycache__/
+.ruff_cache/

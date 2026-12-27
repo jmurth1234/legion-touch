@@ -1,0 +1,631 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index dc14e73..9b0ff3c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,6 +38,7 @@ option(PLASMA_KEYBOARD_VIBRATION_ENABLED "Whether to enable haptic feedback via
+ find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS
+     Core
+     Gui
++    Network
+     Qml
+     VirtualKeyboard
+     WaylandClient
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8114b89..fac2d07 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -14,6 +14,15 @@ ecm_add_qtwayland_client_protocol(plasma-keyboard PROTOCOL "${Wayland_DATADIR}/w
+ 
+ target_sources(plasma-keyboard PRIVATE
+     main.cpp
++    touchinput.cpp
++    typing.cpp
++    typing.h
++    games.cpp
++    games.h
++    predictor.cpp
++    predictor.h
++    physicalkeyboard.cpp
++    physicalkeyboard.h
+     inputpanelintegration.cpp
+     inputpanelintegration.h
+     inputpanelrole.h
+@@ -86,6 +95,10 @@ ecm_target_qml_sources(plasma-keyboard SOURCES
+     qml/LanguagePopupDelegate.qml
+     qml/DiacriticsOverlay.qml
+     qml/OverlayWindow.qml
++    qml/EmojiPage.qml
++    qml/LineDrawing.qml
++    qml/SuggestionBar.qml
++    qml/TerminalBar.qml
+ )
+ ecm_finalize_qml_module(plasma-keyboard)
+ 
+@@ -111,6 +124,7 @@ target_link_libraries(plasma-keyboard
+     Qt::DBus
+     Qt::Gui
+     Qt::GuiPrivate
++    Qt::Network
+     Qt::VirtualKeyboard
+     Qt::WaylandClient
+     Qt::WaylandClientPrivate
+diff --git a/src/inputlisteneritem.cpp b/src/inputlisteneritem.cpp
+index ca6bb6a..f86f358 100644
+--- a/src/inputlisteneritem.cpp
++++ b/src/inputlisteneritem.cpp
+@@ -10,6 +10,7 @@
+ #include "inputmethod_p.h"
+ #include "logging.h"
+ #include "plasmakeyboardsettings.h"
++#include "typing.h"
+ 
+ #include "overlay/longpresstrigger.h"
+ #include "overlay/overlaycontroller.h"
+@@ -50,6 +51,8 @@ InputListenerItem::InputListenerItem()
+     : m_input(&(*s_im))
+     , m_overlayController(new OverlayController(&m_input, this))
+ {
++    setUpTouchTyping();
++
+     // Grab and listen to physical keyboard input
+     m_input.setGrabbing(true);
+ 
+@@ -60,6 +63,14 @@ InputListenerItem::InputListenerItem()
+ 
+     connect(&m_input, &InputPlugin::contextChanged, this, [this] {
+         const bool hasContext = m_input.hasContext();
++        if (!hasContext && holdOpen()) {
++            return;
++        }
++        if (!m_holding) {
++            typing()->reset(false);
++            m_correctedWord.clear();
++            m_autoSpaced.clear();
++        }
+ 
+         // Cancel any pending overlay state when the input context changes (focus loss or target swap)
+         if (m_overlayController) {
+@@ -68,8 +79,13 @@ InputListenerItem::InputListenerItem()
+ 
+         if (hasContext) {
+             QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
+-            QGuiApplication::inputMethod()->show();
++            if (dismissed()) {
++                deactivate();
++            } else if (!staysHidden()) {
++                QGuiApplication::inputMethod()->show();
++            }
+         } else {
++            m_requested = false;
+             QGuiApplication::inputMethod()->setVisible(false);
+         }
+     });
+@@ -85,7 +101,7 @@ InputListenerItem::InputListenerItem()
+ 
+         if (m_input.hasContext()) {
+             // Re-activate when text input activates, and there is context
+-            if (!window()->isVisible()) {
++            if (!window()->isVisible() && !staysHidden()) {
+                 QGuiApplication::inputMethod()->setVisible(true);
+             }
+ 
+@@ -96,11 +112,15 @@ InputListenerItem::InputListenerItem()
+         }
+     });
+     connect(&m_input, &InputPlugin::deactivate, this, [this] {
++        if (m_holding) {
++            return;
++        }
+         QGuiApplication::inputMethod()->setVisible(false);
+         QGuiApplication::inputMethod()->reset();
+     });
+-    connect(&m_input, &InputPlugin::resetRequested, this, [] {
++    connect(&m_input, &InputPlugin::resetRequested, this, [this] {
+         QGuiApplication::inputMethod()->reset();
++        fieldReturned();
+     });
+     connect(QGuiApplication::inputMethod(), &QInputMethod::visibleChanged, this, [this] {
+         window()->setVisible(QGuiApplication::inputMethod()->isVisible());
+@@ -214,6 +234,9 @@ QVariant InputListenerItem::inputMethodQuery(Qt::InputMethodQuery query) const
+         // It deals poorly with current external cursor position change
+         // logic, and causes problems when selecting text with a mouse.
+         qtHints |= Qt::ImhNoPredictiveText;
++        if (m_terminal) {
++            qtHints |= Qt::ImhNoAutoUppercase;
++        }
+ 
+         // if (imHints & InputPlugin::content_hint_default) { }
+         if (imHints & InputPlugin::content_hint_password) {
+@@ -332,6 +355,15 @@ QVariant InputListenerItem::inputMethodQuery(Qt::InputMethodQuery query) const
+ 
+ void InputListenerItem::keyPressEvent(QKeyEvent *event)
+ {
++    // Keys of the layout that are for the keyboard itself
++    if (event->key() == Qt::Key_Launch0) {
++        Q_EMIT emojiRequested();
++        return;
++    }
++    if (event->key() == Qt::Key_Launch1) {
++        hideKeyboard();
++        return;
++    }
+     if (IGNORED_KEYS->find(event->key()) != IGNORED_KEYS->end()) {
+         return;
+     }
+@@ -340,7 +372,7 @@ void InputListenerItem::keyPressEvent(QKeyEvent *event)
+     for (auto key : keys) {
+         // Simulate key press only if it's not textual
+         if (event->text().isEmpty() || key == XKB_KEY_Return) { // (return is technically "\n")
+-            m_input.keysym(QDateTime::currentMSecsSinceEpoch(), key, InputPlugin::Pressed, 0);
++            sendKeysym(key, true);
+         }
+     }
+ }
+@@ -355,10 +387,10 @@ void InputListenerItem::keyReleaseEvent(QKeyEvent *event)
+     for (auto key : keys) {
+         if (event->text().isEmpty() || key == XKB_KEY_Return) { // (return is technically "\n")
+             // Simulate the keyboard press for non textual keys
+-            m_input.keysym(QDateTime::currentMSecsSinceEpoch(), key, InputPlugin::Released, 0);
++            sendKeysym(key, false);
+         } else {
+             // If we have text coming as a key event, use it to commit the string
+-            m_input.commit(event->text());
++            typeText(event->text());
+         }
+     }
+ }
+diff --git a/src/inputlisteneritem.h b/src/inputlisteneritem.h
+index 1478c67..eeb987e 100644
+--- a/src/inputlisteneritem.h
++++ b/src/inputlisteneritem.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include <KConfigWatcher>
++
+ #include <QQuickItem>
+ #include <QQuickWindow>
+ #include <QVirtualKeyboardInputEngine>
+@@ -16,12 +18,20 @@
+ #include <xkbcommon/xkbcommon.h>
+ 
+ #include "inputplugin.h"
++#include "physicalkeyboard.h"
++
++#include <QElapsedTimer>
++#include <QTimer>
++#include <QVariant>
+ 
+ class OverlayController;
++class Predictor;
++class Typing;
+ 
+ class InputListenerItem : public QQuickItem
+ {
+     Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "local.legion.Keyboard")
+     QML_ELEMENT
+ 
+     Q_PROPERTY(QVirtualKeyboardInputEngine *engine WRITE setEngine)
+@@ -34,6 +44,18 @@ class InputListenerItem : public QQuickItem
+      */
+     Q_PROPERTY(OverlayController *overlayController READ overlayController CONSTANT)
+ 
++    /// Whether the text goes to a terminal, which needs other keys and no help with words.
++    Q_PROPERTY(bool terminal MEMBER m_terminal NOTIFY terminalChanged)
++    /// Whether this is the login or lock screen, where the keyboard takes less room.
++    Q_PROPERTY(bool compact MEMBER m_compact NOTIFY compactChanged)
++    Q_PROPERTY(bool isPrivate MEMBER m_private NOTIFY privateChanged)
++    /// Held for the next key: 4 for Control, 8 for Alt.
++    Q_PROPERTY(int modifiers MEMBER m_modifiers NOTIFY modifiersChanged)
++    /// Three words for the bar above the keys, or fewer.
++    Q_PROPERTY(QStringList suggestions MEMBER m_suggestions NOTIFY suggestionsChanged)
++    /// Which of them space would pick, or -1.
++    Q_PROPERTY(int preferredSuggestion MEMBER m_preferredSuggestion NOTIFY suggestionsChanged)
++
+ public:
+     InputListenerItem();
+ 
+@@ -50,11 +72,138 @@ public:
+      */
+     OverlayController *overlayController() const;
+ 
++    static Typing *typing();
++
++    /// Types @p chosen in place of the current word.
++    Q_INVOKABLE void chooseSuggestion(const QString &chosen);
++    Q_INVOKABLE void undo();
++    Q_INVOKABLE void redo();
++    Q_INVOKABLE void paste();
++    Q_INVOKABLE void backspace();
++    Q_INVOKABLE void insertText(const QString &text);
++    /// Presses Escape, Tab or an arrow key, by its Qt::Key.
++    Q_INVOKABLE void pressKey(int key);
++    /// One string of space-separated emoji per category.
++    Q_INVOKABLE QStringList emojiCategories() const;
++    /// Whether the text field holds a password or something else to keep no trace of.
++    bool isPrivate() const;
++    bool holdsKeys() const;
++    void typeHeldKeys();
++    void sendPostponedReturn();
++    Q_INVOKABLE void hideKeyboard();
++
+ Q_SIGNALS:
++    void suggestionsChanged();
++    void emojiRequested();
++    void terminalChanged();
++    void compactChanged();
++    void privateChanged();
++    void modifiersChanged();
+     void keyNavigationPressed(int key);
+     void keyNavigationReleased(int key);
+ 
++public Q_SLOTS:
++    /// D-Bus: show the keyboard even though a physical one is attached.
++    Q_SCRIPTABLE void show();
++    /// D-Bus: which app is in front, by the name of its desktop file.
++    Q_SCRIPTABLE void setApp(const QString &id);
++
++private Q_SLOTS:
++    void compositorVisibleChanged();
++    void setLocked(bool locked);
++
+ private:
++    // Added by Legion Touch, in touchinput.cpp
++    void setUpTouchTyping();
++    void loadSettings();
++
++    // Apps often drop and re-create their text field for a moment while you type.
++    // Keep the keyboard open through that, holding on to keys pressed meanwhile.
++    bool holdOpen();
++    void fieldReturned();
++    void fieldGone();
++    void forceActivate();
++    bool hidesForPhysicalKeyboard() const;
++    /// With a physical keyboard attached, only an explicit request shows this one.
++    bool staysHidden() const;
++    /// Whether the user has hidden the keyboard only a moment ago.
++    bool dismissed() const;
++    void deactivate();
++
++    void typeText(const QString &text);
++    void sendKeysym(uint32_t sym, bool pressed);
++    /// Presses the key that types @p sym with @p modifiers held, or the key in its US place if the layout has none.
++    /// Returns whether there was a key to press.
++    bool pressWith(quint32 modifiers, uint32_t sym);
++    void sendShortcut(uint32_t sym, bool shift = false);
++    /// Sends @p sym with the held modifiers and lets go of them. Returns false if none are held.
++    bool sendModified(uint32_t sym);
++
++    /// Decides what help the text field gets.
++    void updateField();
++    /// Whether this is ordinary English text. If not, such as in a password field, touches are not interpreted.
++    bool isPlainEnglish() const;
++    bool canCorrect() const;
++    bool hasSelection() const;
++    bool startsReplacing();
++    QString suggestionContext() const;
++    /// Corrects the word before the cursor, adding @p separator. Returns whether it did.
++    bool correctWord(const QString &separator);
++    bool backspaceUndoesCorrection();
++
++    bool typedJustNow() const;
++    QString textBeforeCursor() const;
++    /// The text before the word being typed, or a null string if the app hasn't caught up.
++    QString textBeforeWord() const;
++    /// Whether the word being typed is where the cursor is, going by what the app reports.
++    bool wordIsBeforeCursor() const;
++    /// Starts afresh if the cursor was moved away from the word being typed.
++    void forgetMovedWord();
++
++    static Predictor *predictor();
++    void updateSuggestions();
++    /// Words the model expects after @p context that start with what was typed.
++    QStringList predictedWords(const QString &context);
++    /// Suggestions before the first letter of a word.
++    QStringList nextWords(const QStringList &predicted);
++
++    KConfigWatcher::Ptr m_settings;
++    bool m_autocorrect = true;
++    bool m_showSuggestions = true;
++    bool m_hideForPhysicalKeyboard = true;
++
++    PhysicalKeyboard m_physicalKeyboard;
++    QElapsedTimer m_dismissed;
++    bool m_requested = false;
++    bool m_compact = false;
++    bool m_private = false;
++    bool m_wasPrivate = false; // the field said so earlier
++
++    bool m_holding = false;
++    int m_reopened = 0;
++    QTimer m_holdTimer;
++    QElapsedTimer m_lastReopen;
++    QList<QVariant> m_heldKeys; // QString to type, or uint keysym to click
++
++    bool m_terminal = false;
++    bool m_terminalApp = false;
++    int m_modifiers = 0;
++    uint32_t m_modifiedKey = 0; // its release is still to come
++    bool m_replacing = false; // the selection was typed over, and the app has not reported that yet
++    bool m_returnPostponed = false; // keys are held until it is sent, to keep their order
++
++    QElapsedTimer m_lastKey;
++    QTimer m_lateTimer; // stops waiting for a prediction
++    QTimer m_suggestTimer;
++    QStringList m_suggestions;
++    int m_preferredSuggestion = -1;
++    bool m_reportsText = true; // some apps never tell what is in their text field
++    QString m_autoSpaced; // the suggestion that was typed last, with the space after it
++    QString m_typedWord;
++    QString m_correctedWord; // including the separator after it
++    /// Restored by backspace; learned if the user then carries on to the next word.
++    QString m_restoredWord;
++
+     InputPlugin m_input;
+     OverlayController *m_overlayController = nullptr;
+     bool m_keyboardNavigationActive = false;
+diff --git a/src/inputmethod.cpp b/src/inputmethod.cpp
+index c632b5f..e17a067 100644
+--- a/src/inputmethod.cpp
++++ b/src/inputmethod.cpp
+@@ -128,6 +128,30 @@ Keyboard::~Keyboard()
+     //        release();
+ }
+ 
++std::pair<uint32_t, bool> Keyboard::keyFor(xkb_keysym_t sym) const
++{
++    if (mXkbKeymap) {
++        const auto keymap = mXkbKeymap.get();
++        for (xkb_level_index_t level = 0; level < 2; ++level) {
++            for (auto code = xkb_keymap_min_keycode(keymap); code <= xkb_keymap_max_keycode(keymap); ++code) {
++                const xkb_keysym_t *syms = nullptr;
++                if (xkb_keymap_key_get_syms_by_level(keymap, code, 0, level, &syms) == 1 && syms[0] == sym) {
++                    return {code - 8, level == 1};
++                }
++            }
++        }
++    }
++    return {0, false};
++}
++
++std::pair<uint32_t, uint32_t> Keyboard::locks() const
++{
++    if (!mXkbState) {
++        return {0, 0};
++    }
++    return {xkb_state_serialize_mods(mXkbState.get(), XKB_STATE_MODS_LOCKED), xkb_state_serialize_layout(mXkbState.get(), XKB_STATE_LAYOUT_EFFECTIVE)};
++}
++
+ void Keyboard::keyboard_keymap(uint32_t format, int32_t fd, uint32_t size)
+ {
+     mKeymapFormat = format;
+diff --git a/src/inputmethod_p.h b/src/inputmethod_p.h
+index 895165a..adad512 100644
+--- a/src/inputmethod_p.h
++++ b/src/inputmethod_p.h
+@@ -94,6 +94,12 @@ public:
+     Keyboard(::wl_keyboard *keyboard, InputMethodContext *parent);
+     ~Keyboard();
+ 
++    /// The evdev code of the key that types @p sym, and whether it takes Shift. 0 if there is none.
++    std::pair<uint32_t, bool> keyFor(xkb_keysym_t sym) const;
++
++    /// Num Lock and the like, and the index of the keyboard layout, when the compositor last told.
++    std::pair<uint32_t, uint32_t> locks() const;
++
+ Q_SIGNALS:
+     void keyPressed(QKeyEvent *keyEvent);
+     void keyReleased(QKeyEvent *keyEvent);
+diff --git a/src/inputplugin.cpp b/src/inputplugin.cpp
+index 9b14cbf..eb34ca3 100644
+--- a/src/inputplugin.cpp
++++ b/src/inputplugin.cpp
+@@ -7,6 +7,9 @@
+ 
+ #include "inputplugin.h"
+ #include "inputmethod_p.h"
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDateTime>
+ 
+ InputPlugin::InputPlugin(InputMethod *inputMethod)
+ {
+@@ -106,6 +109,44 @@ void InputPlugin::keysym(uint timestamp, uint sym, KeyState state, uint modifier
+     m_context->keysym(m_context->m_latestSerial, timestamp, sym, state, modifiers);
+ }
+ 
++/// The keyboard layout in use. KWin does not tell the input method when it changes, so @p known can be out of date.
++static uint32_t currentLayout(uint32_t known)
++{
++    const auto ask = QDBusMessage::createMethodCall(QStringLiteral("org.kde.keyboard"),
++                                                    QStringLiteral("/Layouts"),
++                                                    QStringLiteral("org.kde.KeyboardLayouts"),
++                                                    QStringLiteral("getLayout"));
++    const QDBusMessage reply = QDBusConnection::sessionBus().call(ask, QDBus::Block, 100);
++    return reply.type() == QDBusMessage::ReplyMessage ? reply.arguments().value(0).toUInt() : known;
++}
++
++void InputPlugin::shortcut(quint32 scancode, quint32 modifiers)
++{
++    if (!m_context) {
++        return;
++    }
++    const uint32_t serial = m_context->m_lastKeyboardSerial;
++    const auto time = uint32_t(QDateTime::currentMSecsSinceEpoch());
++    // KWin takes all of these over for the real keyboard too, so they have to be put back
++    auto [locked, layout] = m_keyboard ? m_keyboard->locks() : std::pair<uint32_t, uint32_t>(0, 0);
++    layout = currentLayout(layout);
++    constexpr uint32_t CapsLock = 2;
++    m_context->modifiers(serial, modifiers, 0, locked & ~CapsLock, 0);
++    m_context->key(serial, time, scancode, Pressed);
++    m_context->key(serial, time, scancode, Released);
++    m_context->modifiers(serial, 0, 0, locked, layout);
++}
++
++bool InputPlugin::shortcutFor(uint32_t sym, quint32 modifiers)
++{
++    const auto [scancode, shift] = m_keyboard ? m_keyboard->keyFor(sym) : std::pair<uint32_t, bool>(0, false);
++    if (scancode == 0) {
++        return false;
++    }
++    shortcut(scancode, modifiers | (shift ? 1 : 0));
++    return true;
++}
++
+ void InputPlugin::key(KeyState state, quint32 scancode)
+ {
+     if (!m_context) {
+diff --git a/src/inputplugin.h b/src/inputplugin.h
+index 9a51153..85c4371 100644
+--- a/src/inputplugin.h
++++ b/src/inputplugin.h
+@@ -78,6 +78,10 @@ public:
+     };
+     void keysym(uint timestamp, uint sym, KeyState state, uint modifiers);
+     void key(KeyState state, quint32 scancode);
++    /// Clicks a key by its evdev code with modifiers held, the way a physical keyboard would.
++    void shortcut(quint32 scancode, quint32 modifiers);
++    /// The same for the key that types @p sym, adding Shift if it takes that. Returns whether there is one.
++    bool shortcutFor(uint32_t sym, quint32 modifiers);
+ 
+     ContentHint contentHint() const;
+     ContentPurpose contentPurpose() const;
+diff --git a/src/main.cpp b/src/main.cpp
+index 7f51c24..f024546 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -6,6 +6,8 @@
+ */
+ 
+ #include "config-plasma-keyboard.h"
++#include "inputlisteneritem.h"
++#include "typing.h"
+ #include "inputpanelintegration.h"
+ #include "layoutpathhelper.h"
+ #include "logging.h"
+@@ -22,6 +24,7 @@
+ #include <QDir>
+ #include <QGuiApplication>
+ #include <QQmlApplicationEngine>
++#include <QQmlContext>
+ #include <QQuickWindow>
+ #include <QWindow>
+ #include <qpa/qwindowsysteminterface.h>
+@@ -38,6 +41,9 @@ int main(int argc, char **argv)
+     qputenv("QT_IM_MODULE", QByteArray("qtvirtualkeyboard"));
+ 
+     initLayoutsPath();
++    if (const QByteArray layouts = qgetenv("LEGION_KEYBOARD_LAYOUTS"); !layouts.isEmpty()) {
++        qputenv("QT_VIRTUALKEYBOARD_LAYOUT_PATH", layouts);
++    }
+ 
+     QGuiApplication application(argc, argv);
+ 
+@@ -88,6 +94,7 @@ int main(int argc, char **argv)
+     // clang-format on
+ 
+     QQmlApplicationEngine view;
++    view.rootContext()->setContextProperty(QStringLiteral("legionTyping"), QVariant::fromValue<QObject *>(InputListenerItem::typing()));
+     KLocalization::setupLocalizedContext(&view);
+ 
+     QObject::connect(&view, &QQmlApplicationEngine::objectCreated, &application, [](QObject *object) {
+diff --git a/src/qml/main.qml b/src/qml/main.qml
+index 703f675..c25fb58 100644
+--- a/src/qml/main.qml
++++ b/src/qml/main.qml
+@@ -30,6 +30,7 @@ InputPanelWindow {
+ 
+             // Close language dialog
+             languageDialog.close();
++            emojiPage.open = false;
+         }
+     }
+ 
+@@ -40,6 +41,8 @@ InputPanelWindow {
+ 
+         keyboardNavigationActive: inputPanel.keyboard.navigationModeActive
+ 
++        onEmojiRequested: emojiPage.open = true
++
+         onKeyNavigationPressed: (key) => {
+             // HACK: invoke the Qt VirtualKeyboard keyboard navigation feature ourselves
+             // See https://github.com/qt/qtvirtualkeyboard/blob/6d810ac41df96f1ad984f56e17f16860bec2abbf/src/virtualkeyboard/qvirtualkeyboardinputcontext_p.h#L110
+@@ -58,6 +61,14 @@ InputPanelWindow {
+         onCandidateSelected: (index) => thing.overlayController.commitCandidate(index)
+     }
+ 
++    // The login and lock screens don't make room for the keyboard, so it leaves their password box free
++    Binding {
++        target: inputPanel.keyboard.style
++        property: "compact"
++        value: thing.compact
++        when: inputPanel.keyboard.style?.compact !== undefined
++    }
++
+     interactiveRegion: Qt.rect(panelWrapper.x, panelWrapper.y, panelWrapper.width, panelWrapper.height)
+ 
+     Kirigami.ShadowedRectangle {
+@@ -81,8 +92,8 @@ InputPanelWindow {
+             // The window isn't floating, so only curve the top
+             bottomLeftRadius: Kirigami.Units.cornerRadius
+             bottomRightRadius: Kirigami.Units.cornerRadius
+-            topLeftRadius: isFullScreenWidth ? 0 : Kirigami.Units.cornerRadius
+-            topRightRadius: isFullScreenWidth ? 0 : Kirigami.Units.cornerRadius
++            topLeftRadius: isFullScreenWidth ? 22 : Kirigami.Units.cornerRadius
++            topRightRadius: isFullScreenWidth ? 22 : Kirigami.Units.cornerRadius
+         }
+         shadow {
+             size: isFullScreenWidth ? 0 : 16
+@@ -98,13 +109,31 @@ InputPanelWindow {
+ 
+         // Never let width & height to be 0, otherwise it can cause problems for setting interactiveRegion
+         width: inputPanel.width > 0 ? (inputPanel.width + padding * 2) : 100
+-        height: inputPanel.height > 0 ? (inputPanel.height + padding * 2) : 100
++        height: inputPanel.height > 0 ? (inputPanel.height + suggestionBar.height + bottomGap + padding * 2) : 100
++        // Keeps the space bar clear of the screen edge, where swipes start
++        readonly property real bottomGap: 14
++
++        TerminalBar {
++            anchors { left: parent.left; right: parent.right; top: parent.top; topMargin: parent.padding }
++            visible: thing.terminal
++            height: suggestionBar.height
++            listener: thing
++        }
++
++        SuggestionBar {
++            id: suggestionBar
++            anchors { left: parent.left; right: parent.right; top: parent.top; topMargin: parent.padding }
++            visible: !thing.terminal && !thing.compact
++            height: thing.compact ? 0 : 44
++            listener: thing
++        }
+ 
+         InputPanel {
+             id: inputPanel
++            visible: !emojiPage.open
+             anchors {
+                 top: parent.top
+-                topMargin: parent.padding
++                topMargin: parent.padding + suggestionBar.height
+                 left: parent.left
+                 leftMargin: parent.padding
+             }
+@@ -147,9 +176,15 @@ InputPanelWindow {
+             }
+ 
+             Component.onCompleted: {
+-                VirtualKeyboardSettings.styleName = "Breeze";
++                VirtualKeyboardSettings.styleName = "LegionTouch";
+                 inputPanel.updateLocales();
+             }
+         }
++
++        EmojiPage {
++            id: emojiPage
++            anchors.fill: inputPanel
++            listener: thing
++        }
+     }
+ }
