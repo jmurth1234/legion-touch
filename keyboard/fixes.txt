@@ -1,0 +1,206 @@
+i	I
+i'm	I'm
+im	I'm
+i've	I've
+ive	I've
+i'll	I'll
+i'd	I'd
+dont	don't
+doesnt	doesn't
+didnt	didn't
+cant	can't
+wont	won't
+isnt	isn't
+wasnt	wasn't
+arent	aren't
+werent	weren't
+havent	haven't
+hasnt	hasn't
+hadnt	hadn't
+wouldnt	wouldn't
+couldnt	couldn't
+shouldnt	shouldn't
+mustnt	mustn't
+youre	you're
+youve	you've
+youll	you'll
+youd	you'd
+theyre	they're
+theyve	they've
+theyll	they'll
+weve	we've
+thats	that's
+whats	what's
+theres	there's
+heres	here's
+hes	he's
+shes	she's
+itll	it'll
+teh	the
+thr	the
+hte	the
+adn	and
+nad	and
+wiht	with
+alot	a lot
+couldve	could've
+shouldve	should've
+wouldve	would've
+couldnt've	couldn't've
+shouldnt've	shouldn't've
+wouldnt've	wouldn't've
+itd	it'd
+theyd	they'd
+havnt	haven't
+alzheimers	Alzheimer's
+aspergers	Asperger's
+everytime	every time
+atleast	at least
+highschool	high school
+thankyou	thank you
+ofthe	of the
+inthe	in the
+eachother	each other
+aswell	as well
+ofcourse	of course
+goodluck	good luck
+infront	in front
+longterm	long-term
+icecream	ice cream
+newyork	New York
+definetly	definitely
+definatly	definitely
+dissapointed	disappointed
+tommorow	tomorrow
+tommorrow	tomorrow
+dosent	doesn't
+publically	publicly
+millenium	millennium
+goverment	government
+wierd	weird
+occured	occurred
+untill	until
+truely	truly
+beleive	believe
+belive	believe
+happend	happened
+accomodate	accommodate
+wich	which
+becuase	because
+surprize	surprise
+surprized	surprised
+surprizes	surprises
+surprizing	surprising
+suprize	surprise
+suprized	surprised
+surpize	surprise
+surpized	surprised
+expertize	expertise
+expertze	expertise
+afterall	after all
+incase	in case
+inbetween	in between
+accidently	accidentally
+wether	whether
+payed	paid
+equipments	equipment
+affaires	affairs
+stoped	stopped
+stoping	stopping
+miniscule	minuscule
+therefor	therefore
+inacse	in case
+your's	yours
+her's	hers
+our's	ours
+their's	theirs
+childrens	children's
+womens	women's
+womans	woman's
+todays	today's
+someones	someone's
+everyones	everyone's
+anyones	anyone's
+nobodys	nobody's
+everybodys	everybody's
+speach	speech
+grammer	grammar
+persistant	persistent
+noone	no one
+neice	niece
+humerous	humorous
+desparate	desperate
+sieze	seize
+definate	definite
+restraunt	restaurant
+hows	how's
+wheres	where's
+yall	y'all
+theyr	they're
+dosnt	doesn't
+donot	do not
+tothe	to the
+onthe	on the
+fromthe	from the
+andthe	and the
+withthe	with the
+ontop	on top
+infact	in fact
+eventhough	even though
+outloud	out loud
+alltime	all time
+moreso	more so
+lightyear	light year
+lightyears	light years
+sargeant	sergeant
+foto	photo
+fotos	photos
+lazer	laser
+lazers	lasers
+develope	develop
+stoopid	stupid
+expresso	espresso
+throwed	threw
+catched	caught
+cought	caught
+teached	taught
+builded	built
+tweek	tweak
+trys	tries
+tryed	tried
+rember	remember
+conveyer	conveyor
+mabey	maybe
+cotten	cotton
+akward	awkward
+countrys	countries
+storys	stories
+heros	heroes
+halfs	halves
+amature	amateur
+celler	cellar
+evry	every
+mistery	mystery
+firey	fiery
+karisma	charisma
+choise	choice
+likey	likely
+potatoe	potato
+vender	vendor
+probly	probably
+becuz	because
+enuf	enough
+nieve	naive
+racoon	raccoon
+racoons	raccoons
+pallette	palette
+transferrable	transferable
+lieing	lying
+dieing	dying
+tounge	tongue
+sistem	system
+sherif	sheriff
+tge	the
+tje	the
+yhe	the
+thst	that

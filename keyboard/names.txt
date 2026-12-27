@@ -1,0 +1,21 @@
+# Names that the dictionaries also have in lower case, with another meaning: "china" is porcelain, and "john" a toilet.
+# The keyboard gives these a capital, as people nearly always mean the name. make-words.py reads this file.
+# Words that are common in lower case, such as "will", "may", "polish" and "turkey", do not belong here.
+
+# Peoples, languages, religions and places
+English German Germans Dutch Danish Welsh Scots Roman Romans Viking Vikings Afghan Afghans Soviet Soviets Latino Latinos
+Christian Jew Jews Catholic Protestant Protestants Baptist Baptists Bible Bibles Torah Cossack Cossacks
+China Japan Brazil Wales Berlin Oxford Colorado Manhattan Surrey Somerset Kent Geneva Genoa Panama Morocco Shanghai Java
+Kashmir Manila Pandora Hamburg Frankfurt Wellington Madras Goa Waterloo Victoria Victorian Wight Derry
+
+# People
+Dora Cesar Borg Bel Ceres John Peter Henry Harry Louis Tom Jack Mike Ben Tony Bob Nick Ed Martin Matt Johnny Josh Charlie Jane Jimmy Jean Roger
+Anna Maria Billy Kelly Graham Bobby Charlotte Ken Victor Brad Benjamin Jerry Nancy Kyle Carl Terry Ian Nelson Murphy Lee
+Morris Franklin Lewis Smith Miller Donna Jill Jenny Molly Timothy Clarence Veronica Sheila Otto Jess Kris Christie
+Randy Troy Logan Harper Shaw Brooks Burke Newton Kirk Khan Cole Warren Cooper Collins Rogers Trump Beth Ruth Maya Marc Rick Sally Joey Ted Romeo Napoleon Caesar
+
+# Months, days and planets
+August Thanksgiving Mars
+
+# Brands
+Google Yahoo Twitter Amazon Android Tesla Jeep Jeeps Barbie

@@ -1,0 +1,12 @@
+line-length = 140
+target-version = "py314"
+
+[lint]
+select = ["B", "BLE", "C90", "E", "F", "I", "UP", "W"]
+
+[lint.isort]
+force-sort-within-sections = true
+order-by-type = false
+
+[lint.mccabe]
+max-complexity = 10
