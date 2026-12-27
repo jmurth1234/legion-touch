@@ -1,0 +1,1026 @@
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index e660766..2788826 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -1,7 +1,7 @@
+ # SPDX-FileCopyrightText: 2026 Aleix Pol <aleixpol@kde.org>
+ # SPDX-License-Identifier: BSD-2-Clause
+ 
+-find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Test WaylandCompositor)
++find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS DBus Test WaylandCompositor)
+ include(ECMAddTests)
+ 
+ file(GENERATE
+@@ -13,6 +13,7 @@ ecm_add_test(mockinputmethodcompositor.cpp LINK_LIBRARIES
+     KF6::ConfigCore
+     PkgConfig::XKBCommon
+     Qt::Core
++    Qt::DBus
+     Qt::Gui
+     Qt::GuiPrivate
+     Qt::Test
+diff --git a/autotests/mockinputmethodcompositor.cpp b/autotests/mockinputmethodcompositor.cpp
+index 09177e7..9ecec95 100644
+--- a/autotests/mockinputmethodcompositor.cpp
++++ b/autotests/mockinputmethodcompositor.cpp
+@@ -4,17 +4,24 @@
+ #include <KConfig>
+ #include <KConfigGroup>
+ #include <QCoreApplication>
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusMetaType>
+ #include <QDir>
+ #include <QElapsedTimer>
+ #include <QGuiApplication>
+ #include <QProcess>
+ #include <QProcessEnvironment>
++#include <QScopeGuard>
+ #include <QSignalSpy>
++#include <QStandardPaths>
+ #include <QTemporaryDir>
+ #include <QTimer>
+ #include <QWindow>
+ #include <QtTest/QTest>
+ 
++#include <optional>
++
+ #include <memory>
+ 
+ #include <QtWaylandCompositor/QWaylandCompositor>
+@@ -24,6 +31,7 @@
+ #include <QtWaylandCompositor/QWaylandOutputMode>
+ #include <QtWaylandCompositor/QWaylandSeat>
+ #include <QtWaylandCompositor/QWaylandSurface>
++#include <QtWaylandCompositor/QWaylandSurfaceGrabber>
+ #include <QtWaylandCompositor/QWaylandXdgShell>
+ #include <private/qxkbcommon_p.h>
+ 
+@@ -48,6 +56,9 @@ using namespace Qt::StringLiterals;
+  */
+ static const bool RUNNING_IN_CI = qEnvironmentVariableIsSet("CI");
+ 
++/// The tests that Legion Touch adds start with "touch" and are for en_GB; the others are for it_IT.
++static const QString LOCALE = qEnvironmentVariable("PLASMA_KEYBOARD_TEST_LOCALE", QStringLiteral("it_IT"));
++
+ static int createAnonymousKeymapFile(off_t size)
+ {
+     int fd = -1;
+@@ -94,6 +105,11 @@ public:
+         send_enter(++m_serial, m_focusSurface, QByteArray());
+     }
+ 
++    void sendLocks(uint32_t locked, uint32_t layout)
++    {
++        send_modifiers(++m_serial, 0, 0, locked, layout);
++    }
++
+     void sendKey(uint32_t key, uint32_t state)
+     {
+         send_key(++m_serial, static_cast<uint32_t>(m_timer.elapsed()), key, state);
+@@ -206,11 +222,63 @@ public:
+         return m_keyboard.get();
+     }
+ 
++    /// A text field for the keyboard to type in, which reports its text the way apps do.
++    void setField(const QString &text, uint32_t purpose = 0, bool reports = true)
++    {
++        m_reports = reports;
++        setText(text, text.size());
++        for (auto *resource : resourceMap()) {
++            send_reset(resource->handle); // KWin sends it first
++            send_content_type(resource->handle, 0, purpose);
++        }
++    }
++
++    void reset()
++    {
++        for (auto *resource : resourceMap()) {
++            send_reset(resource->handle);
++        }
++    }
++
++    void setPurpose(uint32_t purpose)
++    {
++        for (auto *resource : resourceMap()) {
++            send_content_type(resource->handle, 0, purpose);
++        }
++    }
++
++    void setText(const QString &text, int cursor)
++    {
++        m_text = text;
++        m_cursor = cursor;
++        m_selected = 0;
++        report();
++    }
++
++    void selectAll()
++    {
++        selectFrom(0);
++    }
++
++    /// From this character to the end, where the cursor is
++    void selectFrom(int start)
++    {
++        m_selected = m_text.size() - start;
++        m_cursor = m_text.size();
++        report(m_text.first(start).toUtf8().size());
++    }
++
++    QString text() const
++    {
++        return m_text;
++    }
++
+ Q_SIGNALS:
+     void keyboardGrabbed();
+     void commitStringChanged(const QString &commitString);
+     void keysymReceived(uint32_t sym, uint32_t state);
+     void keyReceived(uint32_t key, uint32_t state);
++    void modifiersReceived(uint32_t depressed, uint32_t locked, uint32_t layout);
+ 
+ protected:
+     void zwp_input_method_context_v1_destroy(Resource *resource) override
+@@ -222,6 +290,10 @@ protected:
+     {
+         Q_UNUSED(resource);
+         qInfo().noquote() << "commit_string" << serial << text;
++        m_cursor -= m_selected;
++        m_text.replace(m_cursor, std::exchange(m_selected, 0), text);
++        m_cursor += text.size();
++        report();
+         Q_EMIT commitStringChanged(text);
+     }
+ 
+@@ -235,6 +307,14 @@ protected:
+     {
+         Q_UNUSED(resource);
+         qInfo() << "delete_surrounding_text" << index << length;
++        // In bytes, from the cursor
++        QByteArray before = m_text.first(m_cursor).toUtf8();
++        const QByteArray after = m_text.sliced(m_cursor).toUtf8();
++        if (index <= 0 && -index == int(length) && int(length) <= before.size()) {
++            before.chop(length);
++            m_cursor = QString::fromUtf8(before).size();
++            m_text = QString::fromUtf8(before + after);
++        }
+     }
+ 
+     void zwp_input_method_context_v1_keysym(Resource *resource, uint32_t serial, uint32_t time, uint32_t sym, uint32_t state, uint32_t modifiers) override
+@@ -283,10 +363,23 @@ protected:
+     {
+         Q_UNUSED(resource);
+         Q_UNUSED(serial);
++        Q_EMIT modifiersReceived(mods_depressed, mods_locked, group);
+         xkb_state_update_mask(m_xkbState.get(), mods_depressed, mods_latched, mods_locked, 0, 0, group);
+     }
+ 
+ private:
++    void report(std::optional<uint32_t> anchor = {})
++    {
++        for (auto *resource : resourceMap()) {
++            const uint32_t cursor = m_text.first(m_cursor).toUtf8().size();
++            send_surrounding_text(resource->handle, m_reports ? m_text : QString(), m_reports ? cursor : 0, m_reports ? anchor.value_or(cursor) : 0);
++        }
++    }
++
++    QString m_text;
++    int m_cursor = 0;
++    int m_selected = 0; // characters before the cursor
++    bool m_reports = true;
+     std::unique_ptr<InputMethodKeyboard> m_keyboard;
+     wl_resource *m_focusSurface = nullptr;
+     QXkbCommon::ScopedXKBContext m_xkbContext;
+@@ -378,6 +471,12 @@ public:
+         return m_surface;
+     }
+ 
++    /// The keys, while surface() may be a popup over them
++    QWaylandSurface *keyboardSurface() const
++    {
++        return m_keyboardSurface;
++    }
++
+ Q_SIGNALS:
+     void inputPanelSurfaceCreated();
+     void overlayPanelRequested();
+@@ -406,7 +505,8 @@ protected:
+         });
+ 
+         auto *panelSurface = new InputPanelSurface(wlSurface, resource->client(), id, resource->version(), this);
+-        connect(panelSurface, &InputPanelSurface::toplevelRequested, this, [this] {
++        connect(panelSurface, &InputPanelSurface::toplevelRequested, this, [this, wlSurface] {
++            m_keyboardSurface = wlSurface;
+             ++m_toplevelPanelCount;
+             Q_EMIT toplevelPanelRequested();
+         });
+@@ -423,6 +523,7 @@ private:
+     int m_toplevelPanelCount = 0;
+     wl_resource *m_surfaceResource = nullptr;
+     QWaylandSurface *m_surface = nullptr;
++    QPointer<QWaylandSurface> m_keyboardSurface;
+ };
+ 
+ class InputMethodV1 : public QWaylandCompositorExtensionTemplate<InputMethodV1>, public QtWaylandServer::zwp_input_method_v1
+@@ -538,7 +639,7 @@ private Q_SLOTS:
+         {
+             KConfig cfg(QStringLiteral("plasmakeyboardrc"));
+             KConfigGroup grp(&cfg, QStringLiteral("General"));
+-            grp.writeEntry(QStringLiteral("enabledLocales"), QStringLiteral("it_IT"));
++            grp.writeEntry(QStringLiteral("enabledLocales"), LOCALE);
+             grp.writeEntry(QStringLiteral("keyboardNavigationEnabled"), true);
+             // Set the long press threshold to max to avoid potential flakiness in CI where timing can be unpredictable.
+             grp.writeEntry(QStringLiteral("diacriticsHoldThresholdMs"), 1500);
+@@ -606,7 +707,8 @@ private Q_SLOTS:
+                                QStringLiteral("--args"),
+                                QStringLiteral(PLASMA_KEYBOARD_BINARY_PATH)});
+ #else
+-        m_child->setProgram(QStringLiteral(PLASMA_KEYBOARD_BINARY_PATH));
++        // PLASMA_KEYBOARD_BINARY tests another build, such as an installed one
++        m_child->setProgram(qEnvironmentVariable("PLASMA_KEYBOARD_BINARY", QStringLiteral(PLASMA_KEYBOARD_BINARY_PATH)));
+ #endif
+         m_child->start();
+         QVERIFY2(m_child->waitForStarted(), qPrintable(m_child->errorString()));
+@@ -631,6 +733,14 @@ private Q_SLOTS:
+         }
+     }
+ 
++    void init()
++    {
++        const bool added = QByteArrayView(QTest::currentTestFunction()).startsWith("touch");
++        if (added != (LOCALE == u"en_GB"_s)) {
++            QSKIP("For another locale");
++        }
++    }
++
+     /**
+      * Clean up after each test function.
+      *
+@@ -673,6 +783,19 @@ private Q_SLOTS:
+         QTest::qWait(200);
+     }
+ 
++    void changeSetting(const QString &key, const QString &value)
++    {
++        const QStringList arguments{u"--file"_s, u"legion-keyboardrc"_s, u"--group"_s, u"General"_s, u"--key"_s, key, value};
++        QCOMPARE(QProcess::execute(u"kwriteconfig6"_s, arguments), 0);
++        // Its own --notify can stop before the signal is sent
++        auto changed = QDBusMessage::createSignal(u"/legion_keyboardrc"_s, u"org.kde.kconfig.notify"_s, u"ConfigChanged"_s);
++        qDBusRegisterMetaType<QByteArrayList>();
++        qDBusRegisterMetaType<QHash<QString, QByteArrayList>>();
++        changed << QVariant::fromValue(QHash<QString, QByteArrayList>{{u"General"_s, {key.toUtf8()}}});
++        QVERIFY(QDBusConnection::sessionBus().send(changed));
++        QTest::qWait(500);
++    }
++
+     /**
+      * Helper that simulates a tap on the on-screen keyboard at the given position.
+      *
+@@ -688,7 +811,7 @@ private Q_SLOTS:
+             QVERIFY(surfaceSpy.wait());
+         }
+ 
+-        auto *surface = m_inputPanel->surface();
++        auto *surface = m_inputPanel->keyboardSurface();
+         QVERIFY(surface);
+         QTRY_VERIFY_WITH_TIMEOUT(surface->hasContent(), 5000);
+ 
+@@ -733,14 +856,8 @@ private Q_SLOTS:
+         QTRY_VERIFY_WITH_TIMEOUT(surface->hasContent(), 5000);
+         QTRY_VERIFY_WITH_TIMEOUT(!inputPanelSurfaceSize().isEmpty(), 5000);
+ 
+-        const QSize surfaceSize = inputPanelSurfaceSize();
+-        const qreal keyboardHeight = std::max(surfaceSize.height() * 0.3, 150.0);
+-        constexpr int keysPerRow = 10, numberOfRows = 4;
+-        const qreal keyWidth = static_cast<qreal>(surfaceSize.width()) / keysPerRow;
+-        const QPointF qKeyCenter(keyWidth / 2, surfaceSize.height() - keyboardHeight + keyboardHeight / (numberOfRows * 2));
+-
+         QSignalSpy commitStringSpy(m_inputMethod->context(), &InputMethodContext::commitStringChanged);
+-        tapInputPanel(qKeyCenter);
++        tapInputPanel(keyCentre(0, 0));
+         QVERIFY(commitStringSpy.count() || commitStringSpy.wait());
+         QCOMPARE(commitStringSpy.count(), 1);
+         QCOMPARE(commitStringSpy.first().first().toString(), QStringLiteral("q"));
+@@ -775,6 +892,568 @@ private Q_SLOTS:
+         }
+     }
+ 
++    // --- What Legion Touch adds ---
++
++    void touchCorrectsOnSpace()
++    {
++        startField(u"I like "_s);
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"I like receive "_s);
++    }
++
++    void touchBackspaceUndoesCorrection()
++    {
++        startField(u"I like "_s);
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"I like receive "_s);
++        tap(keyCentre(0, 10));
++        QTRY_COMPARE(field()->text(), u"I like recieve"_s);
++    }
++
++    void touchCorrectsCapitalsInASentence()
++    {
++        const auto shift = [this] {
++            tap(keyCentre(2, 0));
++        };
++        startField(u"yes "_s);
++        shift();
++        type(u"im "_s);
++        QTRY_COMPARE(field()->text(), u"yes I'm "_s);
++        startField(u"yes "_s);
++        shift();
++        type(u"recieve "_s); // can be a name
++        QTRY_COMPARE(field()->text(), u"yes Recieve "_s);
++        startField(u"\"Hello!\" "_s);
++        shift();
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"\"Hello!\" Receive "_s);
++    }
++    void touchLeavesAbbreviationsAlone()
++    {
++        startField(QString());
++        type(u"i"_s);
++        tap(keyCentre(2, 9)); // full stop
++        type(u"e"_s);
++        QTRY_COMPARE(field()->text(), u"i.e"_s);
++        startField(QString());
++        type(u"i "_s);
++        QTRY_COMPARE(field()->text(), u"I "_s);
++    }
++    void touchLeavesUserNamesAlone()
++    {
++        const auto lock = [this](bool locked) {
++            m_locked = locked;
++            const QString saver = u"org.freedesktop.ScreenSaver"_s;
++            auto changed = QDBusMessage::createSignal(u"/ScreenSaver"_s, saver, u"ActiveChanged"_s);
++            changed << locked;
++            QVERIFY(QDBusConnection::sessionBus().registerService(saver)); // the keyboard only listens to this one
++            QVERIFY(QDBusConnection::sessionBus().send(changed));
++            QTest::qWait(500);
++        };
++        startField(QString());
++        lock(true); // the login screen looks the same to the keyboard
++        const auto back = qScopeGuard([&] {
++            lock(false);
++        });
++        type(u"jsmith"_s);
++        QTRY_COMPARE(field()->text(), u"jsmith"_s);
++        tap(keyCentre(1, 9));
++        QTest::qWait(200);
++        QCOMPARE(field()->text(), u"jsmith"_s);
++    }
++    void touchCorrectsWhatReplacesASelection_data()
++    {
++        QTest::addColumn<QString>("typed");
++        QTest::newRow("text of the app") << QString();
++        QTest::newRow("a word just typed") << u"cake"_s;
++    }
++    void touchCorrectsWhatReplacesASelection()
++    {
++        QFETCH(QString, typed);
++        startField(typed.isEmpty() ? u"I like cake"_s : u"I like "_s);
++        type(typed);
++        QTRY_COMPARE(field()->text(), u"I like cake"_s);
++        field()->selectFrom(7);
++        flush();
++        QTest::qWait(100);
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"I like receive "_s);
++    }
++    void touchBackspaceDeletesASelection()
++    {
++        startField(QString());
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"receive "_s);
++        field()->selectAll();
++        QTest::qWait(100);
++        QSignalSpy keysyms(field(), &InputMethodContext::keysymReceived);
++        tap(keyCentre(0, 10));
++        QTRY_VERIFY(!keysyms.isEmpty()); // the app deletes it
++        QCOMPARE(field()->text(), u"receive "_s);
++    }
++    void touchCorrectsOnReturn()
++    {
++        startField(u"I like "_s);
++        type(u"recieve"_s);
++        QSignalSpy keysyms(field(), &InputMethodContext::keysymReceived);
++        tap(keyCentre(1, 9));
++        QTRY_COMPARE(keysyms.count(), 2);
++        QCOMPARE(field()->text(), u"I like receive"_s);
++        QCOMPARE(keysyms[0], (QVariantList{uint(XKB_KEY_Return), uint(WL_KEYBOARD_KEY_STATE_PRESSED)}));
++        QCOMPARE(keysyms[1], (QVariantList{uint(XKB_KEY_Return), uint(WL_KEYBOARD_KEY_STATE_RELEASED)}));
++        QTest::qWait(100);
++        QCOMPARE(keysyms.count(), 2);
++    }
++
++    void touchLeavesPasswordsAlone()
++    {
++        const uint32_t password = 8 /* content_purpose_password */;
++        startField(QString(), password);
++        // After "th", a touch near the edge of W would count as E in ordinary text
++        type(u"th"_s);
++        tap(keyCentre(0, 1) + QPointF(0.35 * keyWidth(), 0));
++        type(u" recieve "_s);
++        QTRY_COMPARE(field()->text(), u"thw recieve "_s);
++        // The bar is empty
++        tapWord(0);
++        QTest::qWait(200);
++        QCOMPARE(field()->text(), u"thw recieve "_s);
++    }
++
++    void touchLeavesVisiblePasswordsAlone()
++    {
++        const uint32_t password = 8 /* content_purpose_password */;
++        startField(QString(), password);
++        field()->setPurpose(0); // the user makes it visible
++        flush();
++        QTest::qWait(100);
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"recieve "_s);
++
++        // The next field in the same window
++        startField(QString());
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"receive "_s);
++        // Also if the reset comes last
++        startField(QString(), password);
++        field()->setText(QString(), 0);
++        field()->setPurpose(0);
++        field()->reset();
++        flush();
++        QTest::qWait(500);
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"receive "_s);
++    }
++    void touchReadsTouchesInText()
++    {
++        startField(u"I like "_s);
++        type(u"th"_s);
++        tap(keyCentre(0, 1) + QPointF(0.35 * keyWidth(), 0));
++        QTRY_COMPARE(field()->text(), u"I like the"_s);
++    }
++
++    void touchKeepsQuotes()
++    {
++        startField(u"She said "_s);
++        pullDown(keyCentre(1, 7)); // the apostrophe on K
++        type(u"recieve"_s);
++        QTRY_COMPARE(field()->text(), u"She said 'recieve"_s);
++        type(u" "_s);
++        QTRY_COMPARE(field()->text(), u"She said 'receive "_s);
++        type(u"dogs"_s);
++        pullDown(keyCentre(1, 7));
++        type(u" "_s);
++        QTRY_COMPARE(field()->text(), u"She said 'receive dogs' "_s);
++    }
++
++    void touchControlInATerminal_data()
++    {
++        QTest::addColumn<QByteArray>("layout");
++        QTest::addColumn<int>("key");
++        QTest::newRow("latin") << QByteArray("us") << KEY_C;
++        QTest::newRow("dvorak") << QByteArray("us(dvorak)") << KEY_I;
++        QTest::newRow("cyrillic") << QByteArray("ru") << KEY_C;
++    }
++
++    void touchControlInATerminal()
++    {
++        if (QStandardPaths::locate(QStandardPaths::ApplicationsLocation, u"test-terminal.desktop"_s).isEmpty()) {
++            QSKIP("Needs the made-up terminal that compositor-tests.sh sets up");
++        }
++        QFETCH(QByteArray, layout);
++        QFETCH(int, key);
++        const auto setApp = [](const QString &id) {
++            auto call = QDBusMessage::createMethodCall(u"local.legion.Keyboard"_s, u"/Keyboard"_s, u"local.legion.Keyboard"_s, u"setApp"_s);
++            call << id;
++            QDBusConnection::sessionBus().call(call);
++        };
++        const auto back = qScopeGuard([&] {
++            setApp(QString());
++            setKeymap("us", nullptr);
++        });
++        const auto [name, variant] = std::pair(layout.split('(').first(), layout.contains('(') ? QByteArray("dvorak") : QByteArray());
++        setKeymap(name.constData(), variant.isEmpty() ? nullptr : variant.constData());
++        startField(QString());
++        setApp(u"test-terminal"_s);
++        QTest::qWait(300);
++        QSignalSpy keys(field(), &InputMethodContext::keyReceived);
++        QSignalSpy modifiers(field(), &InputMethodContext::modifiersReceived);
++        tapBar(2.5 / 13); // ctrl
++        type(u"c"_s);
++        QTRY_COMPARE(keys.count(), 2);
++        QCOMPARE(keys[0][0].toInt(), key);
++        QCOMPARE(modifiers[0][0].toInt(), 4); // Control
++        QCOMPARE(field()->text(), QString());
++        type(u"c"_s); // it was held for one key only
++        QTRY_COMPARE(field()->text(), u"c"_s);
++    }
++
++    void touchFollowsTheApp()
++    {
++        const auto setApp = [](const QString &id) {
++            auto call = QDBusMessage::createMethodCall(u"local.legion.Keyboard"_s, u"/Keyboard"_s, u"local.legion.Keyboard"_s, u"setApp"_s);
++            call << id;
++            QDBusConnection::sessionBus().call(call);
++        };
++        if (QStandardPaths::locate(QStandardPaths::ApplicationsLocation, u"test-terminal.desktop"_s).isEmpty()) {
++            QSKIP("Needs the made-up terminal that compositor-tests.sh sets up");
++        }
++        startField(QString());
++        setApp(u"test-terminal"_s);
++        QTest::qWait(300);
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"recieve "_s); // nothing is corrected in a terminal
++        setApp(QString()); // the desktop or a panel
++        QTest::qWait(300);
++        startField(QString());
++        type(u"recieve "_s);
++        QTRY_COMPARE(field()->text(), u"receive "_s);
++    }
++
++    void touchSuggestionReplacesWord()
++    {
++        startField(u"I like "_s);
++        type(u"frien"_s);
++        QTest::qWait(200);
++        tapWord(1);
++        QTRY_COMPARE(field()->text(), u"I like friend "_s);
++    }
++
++    void touchSuggestionSpaceGivesWayToPunctuation()
++    {
++        startField(u"I like "_s);
++        type(u"frien"_s);
++        QTest::qWait(200);
++        tapWord(1);
++        QTRY_COMPARE(field()->text(), u"I like friend "_s);
++        tap(keyCentre(2, 9)); // full stop
++        QTRY_COMPARE(field()->text(), u"I like friend."_s);
++        QTest::qWait(500);
++        tapWord(1); // a word would join the full stop, so none is there
++        QTest::qWait(200);
++        QCOMPARE(field()->text(), u"I like friend."_s);
++    }
++
++    void touchSuggestionSpaceIsForgottenInAnotherField()
++    {
++        startField(u"I like "_s);
++        type(u"frien"_s);
++        QTest::qWait(200);
++        tapWord(1);
++        QTRY_COMPARE(field()->text(), u"I like friend "_s);
++        // The space here is the user's own
++        startField(u"Dear "_s);
++        tap(keyCentre(2, 9));
++        QTRY_COMPARE(field()->text(), u"Dear ."_s);
++    }
++
++    void touchKeepsKeysWhileTheFieldIsAway()
++    {
++        startField(QString());
++        type(u"hel"_s);
++        QTRY_COMPARE(field()->text(), u"hel"_s);
++        m_inputMethod->sendDeactivate(); // some apps do this in the middle of a word
++        type(u"p"_s);
++        QVERIFY(m_inputPanel->surface()->hasContent());
++        returnField(u"hel"_s);
++        QTRY_COMPARE(field()->text(), u"help"_s);
++        QTest::qWait(700); // it does not close later either
++        QVERIFY(m_inputPanel->surface()->hasContent());
++    }
++    void touchClosesWhenTheFieldStaysAway()
++    {
++        startField(QString());
++        type(u"hel"_s);
++        QTRY_COMPARE(field()->text(), u"hel"_s);
++        const auto back = qScopeGuard([this] {
++            showPanelAgain();
++        });
++        m_inputMethod->sendDeactivate();
++        type(u"p"_s);
++        QTRY_VERIFY_WITH_TIMEOUT(!isPanelShown(), 2000);
++        returnField(u"hel"_s);
++        QTRY_VERIFY(isPanelShown());
++        QTest::qWait(200);
++        QCOMPARE(field()->text(), u"hel"_s); // the p was for a field that is gone
++    }
++    void touchStaysHiddenForAKeyboard()
++    {
++        const QString devices = qEnvironmentVariable("LEGION_KEYBOARD_SYSFS");
++        if (devices.isEmpty()) {
++            QSKIP("Needs the made-up devices that compositor-tests.sh sets up");
++        }
++        const QString device = devices + u"/input9"_s;
++        const auto back = qScopeGuard([&] {
++            QDir(device).removeRecursively();
++            QTest::qWait(700);
++            showPanelAgain();
++        });
++        const auto write = [&](const QString &name, const QByteArray &value) {
++            QFile file(device + u'/' + name);
++            QVERIFY(QDir().mkpath(QFileInfo(file).path()) && file.open(QIODevice::WriteOnly));
++            file.write(value);
++        };
++        startField(QString());
++        QVERIFY(isPanelShown());
++        write(u"id/bustype"_s, "0003");
++        write(u"id/vendor"_s, "046d");
++        write(u"id/product"_s, "c31c");
++        write(u"capabilities/key"_s, "fffffffffffffffe");
++        QTRY_VERIFY_WITH_TIMEOUT(!isPanelShown(), 3000);
++        startField(u"text"_s);
++        QVERIFY(!isPanelShown());
++        showPanelAgain(); // the button in the dock wins
++        QVERIFY(isPanelShown());
++    }
++    void touchHidesRecentEmojiInPrivateFields()
++    {
++        const auto emoji = [this](int row) { // types one from the first column, and returns it
++            const QString before = field()->text();
++            tap(keyCentre(row, 0));
++            return QTest::qWaitFor([&] {
++                return field()->text() != before;
++            }) ? field()->text().sliced(before.size()) : QString();
++        };
++        const auto tapPageKey = [this](double column) {
++            tap(keyCentre(3, column));
++            QTest::qWait(300);
++        };
++        constexpr double Emoji = 1.1, Letters = 0;
++        startField(QString());
++        tapPageKey(Emoji);
++        const QString first = emoji(0);
++        const QString second = emoji(1);
++        QVERIFY(!first.isEmpty() && !second.isEmpty() && first != second);
++        tapPageKey(Letters);
++        tapPageKey(Emoji);
++        QCOMPARE(emoji(0), second); // the last one used comes first
++        startField(QString(), 8); // a password, with the page still open
++        QCOMPARE(emoji(0), first);
++        tapPageKey(Letters);
++        tapPageKey(Emoji);
++        QCOMPARE(emoji(0), first);
++        tapPageKey(Letters);
++        startField(QString());
++    }
++    void touchFollowsTheBlockedWords()
++    {
++        const auto block = [this](const QString &words) {
++            changeSetting(u"BlockedWords"_s, words);
++        };
++        const auto back = qScopeGuard([&] {
++            block(u"all"_s);
++        });
++        for (const auto &[blocked, expected] : {std::pair(u"slurs"_s, u"fucking "_s), std::pair(u"all"_s, u"fukcing "_s)}) {
++            block(blocked);
++            startField(QString());
++            type(u"fukcing "_s);
++            QTRY_COMPARE(field()->text(), expected);
++        }
++    }
++    void touchPredictsAfterABrokenModel()
++    {
++        const QString data = qEnvironmentVariable("LEGION_KEYBOARD_DATA");
++        if (data.isEmpty() || QStandardPaths::findExecutable(u"llama-server"_s).isEmpty()) {
++            QSKIP("Needs the stand-in for llama-server, which compositor-tests.sh sets up");
++        }
++        const auto choose = [&data](const QString &model) {
++            QDir().mkpath(data + u"/model"_s);
++            QFile file(data + u"/model/"_s + model);
++            QFile use(data + u"/model/use"_s);
++            return file.open(QIODevice::WriteOnly) && file.write("model") == 5 && use.open(QIODevice::WriteOnly) && use.write(model.toUtf8()) == model.size();
++        };
++        const auto off = qScopeGuard([&data] {
++            QFile::remove(data + u"/model/use"_s);
++            QFile::remove(data + u"/prompts"_s);
++        });
++        const auto failures = [&data] {
++            return QFileInfo(data + u"/failures"_s).size();
++        };
++        QVERIFY(choose(u"broken.gguf"_s));
++        startField(u"I would like a"_s);
++        for (int i = 0; i < 40 && failures() < 3; ++i) {
++            type(u" "_s);
++            QTest::qWait(500);
++        }
++        for (int i = 0; i < 8; ++i) {
++            type(u" "_s);
++            QTest::qWait(500);
++        }
++        QCOMPARE(failures(), 3); // it gives up on this one
++        QVERIFY(choose(u"working.gguf"_s));
++        for (int i = 0; i < 20 && !QFile::exists(data + u"/prompts"_s); ++i) {
++            type(u" "_s);
++            QTest::qWait(500);
++        }
++        QVERIFY(QFile::exists(data + u"/prompts"_s));
++    }
++
++    void touchPredictsWithoutPasswords()
++    {
++        const QString data = qEnvironmentVariable("LEGION_KEYBOARD_DATA");
++        if (data.isEmpty() || QStandardPaths::findExecutable(u"llama-server"_s).isEmpty()) {
++            QSKIP("Needs the stand-in for llama-server, which compositor-tests.sh sets up");
++        }
++        const auto write = [&data](const QString &name, const QByteArray &contents) {
++            QFile file(data + u"/model/"_s + name);
++            return QDir().mkpath(data + u"/model"_s) && file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
++        };
++        const auto prompts = [&data] {
++            QFile file(data + u"/prompts"_s);
++            return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
++        };
++        QVERIFY(write(u"test.gguf"_s, "model") && write(u"use"_s, "test.gguf"));
++        const auto off = qScopeGuard([&data] {
++            QFile::remove(data + u"/model/use"_s);
++        });
++        startField(u"I would like a"_s);
++        // After it finds no model, the keyboard only looks again on a key that comes some seconds later
++        for (int i = 0; i < 20 && prompts().isEmpty(); ++i) {
++            type(u" "_s);
++            QTest::qWait(500);
++        }
++        QVERIFY(prompts().contains(u"I would like a"_s));
++        startField(u"I want a"_s);
++        type(u" "_s);
++        QTRY_VERIFY(prompts().contains(u"I want a"_s));
++        QTest::qWait(300);
++        tapWord(0); // the bar offers what the model expects
++        QTRY_COMPARE(field()->text(), u"I want a banana "_s);
++
++        {
++            // Corrections use the model too
++            const auto on = qScopeGuard([this] {
++                changeSetting(u"Suggestions"_s, u"true"_s);
++            });
++            changeSetting(u"Suggestions"_s, u"false"_s);
++            startField(u"I need a"_s);
++            type(u" "_s);
++            QTRY_VERIFY(prompts().contains(u"I need a"_s));
++        }
++
++        const uint32_t password = 8 /* content_purpose_password */;
++        startField(u"hunter"_s, password);
++        type(u"secret "_s);
++        QTRY_COMPARE(field()->text(), u"huntersecret "_s);
++        QTest::qWait(500);
++        QVERIFY2(!prompts().contains(u"hunter"_s) && !prompts().contains(u"secret"_s), qPrintable(prompts()));
++    }
++
++    void touchSuggestionAfterCursorMoved()
++    {
++        startField(u"Keep this. "_s);
++        type(u"fri"_s);
++        QTRY_COMPARE(field()->text(), u"Keep this. fri"_s);
++        QTest::qWait(200);
++        // The user taps elsewhere in the text, and then on the bar
++        field()->setText(field()->text(), 4);
++        tapWord(1);
++        QTest::qWait(300);
++        QVERIFY2(field()->text().startsWith(u"Keep"_s), qPrintable(field()->text()));
++        QVERIFY2(field()->text().endsWith(u" this. fri"_s), qPrintable(field()->text()));
++    }
++
++    void touchNoSuggestionsWithoutText()
++    {
++        startField(QString(), 0, false);
++        const QImage starters = words();
++        startField(QString(), 8 /* content_purpose_password */);
++        QTRY_VERIFY(words() != starters);
++        const QImage empty = words();
++        startField(QString(), 0, false);
++        QTRY_COMPARE(words(), starters);
++        type(u"fri"_s);
++        QTRY_COMPARE(field()->text(), u"fri"_s);
++        QTest::qWait(250); // the bar follows after 60 ms, and gives up on the app after 400 ms
++        QCOMPARE(words(), empty); // it can be a password
++        QTest::qWait(800);
++        tapWord(1);
++        QTest::qWait(200);
++        QCOMPARE(field()->text(), u"fri"_s);
++    }
++
++    void touchUndoFollowsLayout_data()
++    {
++        QTest::addColumn<QByteArray>("layout");
++        QTest::addColumn<int>("key");
++        QTest::newRow("qwerty") << QByteArray("gb") << KEY_Z;
++        QTest::newRow("azerty") << QByteArray("fr") << KEY_W;
++        QTest::newRow("qwertz") << QByteArray("de") << KEY_Y;
++        QTest::newRow("cyrillic") << QByteArray("ru") << KEY_Z;
++    }
++
++    void touchUndoFollowsLayout()
++    {
++        QFETCH(QByteArray, layout);
++        QFETCH(int, key);
++        setKeymap(layout.constData());
++        startField(u"text "_s);
++        QTest::qWait(100);
++        QSignalSpy keys(field(), &InputMethodContext::keyReceived);
++        QSignalSpy modifiers(field(), &InputMethodContext::modifiersReceived);
++        tapBar(0.035);
++        QTRY_COMPARE(keys.count(), 2);
++        QCOMPARE(keys[0][0].toInt(), key);
++        QCOMPARE(modifiers[0][0].toInt(), 4); // Control
++        setKeymap("us", nullptr);
++    }
++    void touchUndoKeepsLocksAndLayout()
++    {
++        setKeymap("gb,de");
++        startField(u"text "_s);
++        constexpr uint32_t CapsLock = 2;
++        constexpr uint32_t NumLock = 16;
++        field()->keyboard()->sendLocks(CapsLock | NumLock, 1);
++        flush();
++        QTest::qWait(100);
++        QSignalSpy modifiers(field(), &InputMethodContext::modifiersReceived);
++        tapBar(0.035);
++        QTRY_COMPARE(modifiers.count(), 2);
++        QCOMPARE(modifiers[0], (QVariantList{4u, NumLock, 0u}));
++        QCOMPARE(modifiers[1], (QVariantList{0u, CapsLock | NumLock, 1u}));
++        field()->keyboard()->sendLocks(0, 0);
++        setKeymap("us", nullptr);
++    }
++    void touchKeepsTheOrderAfterReturn()
++    {
++        startField(QString());
++        type(u"recieve"_s);
++        QTRY_COMPARE(field()->text(), u"recieve"_s);
++        m_inputMethod->sendDeactivate();
++        tap(keyCentre(1, 9)); // Return
++        type(u"ok"_s);
++        returnField(u"recieve"_s);
++        QString atReturn;
++        connect(field(), &InputMethodContext::keysymReceived, this, [&](uint32_t sym, uint32_t state) {
++            if (sym == XKB_KEY_Return && state == 1) {
++                atReturn = field()->text();
++            }
++        });
++        QTRY_COMPARE(atReturn, u"receive"_s);
++        QTRY_COMPARE(field()->text(), u"receiveok"_s);
++        disconnect(field(), &InputMethodContext::keysymReceived, this, nullptr);
++    }
++
+     void testLongPressShowsOverlayPanel()
+     {
+         QSignalSpy overlaySpy(m_inputPanel.get(), &InputPanelV1::overlayPanelRequested);
+@@ -1008,6 +1687,144 @@ private Q_SLOTS:
+     }
+ 
+ private:
++    InputMethodContext *field() const
++    {
++        return m_inputMethod->context();
++    }
++
++    /// The panel with the keys, at the bottom of a surface as large as the screen
++    double barHeight() const
++    {
++        return m_locked ? 0 : 44;
++    }
++    QRectF panel() const
++    {
++        const auto *surface = m_inputPanel->keyboardSurface();
++        const QSizeF size = surface ? surface->destinationSize() : QSizeF();
++        const double height = (m_locked ? 0.335 : 0.42) * size.height() + barHeight() + 14; // the keys, the bar above and the gap below
++        return {0, size.height() - height, size.width(), height};
++    }
++
++    double keyWidth() const
++    {
++        return panel().width() / 11.19;
++    }
++
++    QPointF keyCentre(int row, double column) const
++    {
++        const double indent = row == 1 ? 0.4 : 0;
++        return {(indent + column + 0.5) * keyWidth(), panel().top() + barHeight() + (row + 0.5) * (panel().height() - barHeight() - 14) / 4};
++    }
++
++    bool isPanelShown() const
++    {
++        return m_inputPanel->surface() && m_inputPanel->surface()->hasContent();
++    }
++    void returnField(const QString &text)
++    {
++        m_inputMethod->sendActivate();
++        field()->setField(text);
++        flush();
++    }
++    /// Without this, the keyboard only hears of a change when it draws next, and it does not while it is hidden.
++    void flush()
++    {
++        wl_display_flush_clients(m_compositor->display());
++    }
++    void showPanelAgain()
++    {
++        if (!field()) {
++            returnField(QString());
++        }
++        QDBusConnection::sessionBus().call(
++            QDBusMessage::createMethodCall(u"local.legion.Keyboard"_s, u"/Keyboard"_s, u"local.legion.Keyboard"_s, u"show"_s));
++        QTRY_VERIFY(isPanelShown());
++    }
++    void startField(const QString &text, uint32_t purpose = 0, bool reports = true)
++    {
++        QTest::qWait(450); // nobody types in another field sooner than this
++        field()->setField(text, purpose, reports);
++        flush();
++        QTest::qWait(100);
++    }
++
++    void tap(const QPointF &position)
++    {
++        tapInputPanel(position);
++        QTest::qWait(60);
++    }
++
++    /// Pulls a key down for the symbol on it
++    void pullDown(const QPointF &key)
++    {
++        auto *surface = m_inputPanel->keyboardSurface();
++        const QPointF end = key + QPointF(0, 0.95 * (panel().height() - 58) / 4);
++        m_seat->sendTouchPointPressed(surface, 0, key);
++        for (int step = 1; step <= 4; ++step) {
++            m_seat->sendTouchFrameEvent(surface->client());
++            wl_display_flush_clients(m_compositor->display());
++            QTest::qWait(20);
++            m_seat->sendTouchPointMoved(surface, 0, key + (end - key) * step / 4);
++        }
++        m_seat->sendTouchFrameEvent(surface->client());
++        m_seat->sendTouchPointReleased(surface, 0, end);
++        m_seat->sendTouchFrameEvent(surface->client());
++        wl_display_flush_clients(m_compositor->display());
++        QTest::qWait(60);
++    }
++
++    void tapBar(double part)
++    {
++        tap(panel().topLeft() + QPointF(part * panel().width(), 22));
++    }
++
++    void tapWord(int index)
++    {
++        tapBar(0.164 + 0.67 * (index + 0.5) / 3);
++    }
++
++    /// To see what a test sees
++    QImage screenshot()
++    {
++        QImage result;
++        QWaylandSurfaceGrabber grabber(m_inputPanel->keyboardSurface());
++        connect(&grabber, &QWaylandSurfaceGrabber::success, this, [&result](const QImage &image) {
++            result = image;
++        });
++        QSignalSpy done(&grabber, &QWaylandSurfaceGrabber::success);
++        grabber.grab();
++        if (!done.count()) {
++            done.wait();
++        }
++        return result;
++    }
++
++    /// The part of the bar that shows the suggestions
++    QImage words()
++    {
++        const QImage all = screenshot();
++        const double scale = all.width() / panel().width();
++        const QRectF bar(0.164 * panel().width(), panel().top() + 2, 0.67 * panel().width(), barHeight() - 4);
++        return all.copy(QRectF(bar.topLeft() * scale, bar.size() * scale).toRect());
++    }
++
++    /// Types lower case letters and spaces
++    void type(const QString &text)
++    {
++        static const QStringList rows{u"qwertyuiop"_s, u"asdfghjkl"_s, u" zxcvbnm"_s};
++        for (const QChar c : text) {
++            if (c == u' ') {
++                tap(keyCentre(3, 4.5));
++                continue;
++            }
++            for (int row = 0; row < rows.size(); ++row) {
++                if (const auto column = rows[row].indexOf(c); column >= 0) {
++                    tap(keyCentre(row, column));
++                }
++            }
++        }
++    }
++
+     /**
+      * Helper that simulates compositor-side auto-repeat when a key is held.
+      *
+@@ -1050,6 +1867,7 @@ private:
+     }
+ 
+     QTemporaryDir m_runtimeDir;
++    bool m_locked = false;
+     QTemporaryDir m_home;
+     QString m_socketPath;
+ 
