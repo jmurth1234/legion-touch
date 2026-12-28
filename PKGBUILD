@@ -4,7 +4,7 @@
 pkgname=legion-touch
 pkgver=0.1
 _plasma=6.8.4
-pkgrel=3
+pkgrel=4
 pkgdesc="Touch desktop for the Legion Go on Plasma"
 arch=(x86_64)
 url="https://github.com/jmurth1234/legion-touch"

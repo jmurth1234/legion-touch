@@ -9,6 +9,7 @@ import yaml
 
 from focus import Focus
 from pin import Pin
+from reconnect import Reconnect
 from steam_context import CONTROLLER_LOG, SteamContext
 
 
@@ -99,6 +100,16 @@ def main(focus_class=Focus, manual_switch=True):
             if "touchpad" not in current_targets:
                 device.SetTargetDevices(desktop_targets)
 
+    def replug(unplug):
+        """Takes the virtual controller away, or gives it back."""
+        root = bus.get_object(SERVICE, ROOT, introspect=False)
+        for path, interfaces in root.GetManagedObjects(dbus_interface=OBJECT_MANAGER).items():
+            if interfaces.get(COMPOSITE, {}).get("Name") == "Lenovo Legion Go":
+                targets = [t for t in steam_targets if t in ("keyboard", "mouse")] if unplug else steam_targets
+                dbus.Interface(bus.get_object(SERVICE, path, introspect=False), COMPOSITE).SetTargetDevices(
+                    dbus.Array(targets, signature="s"))
+
+    reconnect = Reconnect(bus, replug)
     pin = Pin()
     pending = None
 
@@ -139,6 +150,8 @@ def main(focus_class=Focus, manual_switch=True):
                 set_profile(state[0], reload_layout)
                 loaded_version = state[1]
                 last_state = state
+            if mode == "gamepad":
+                reconnect.check(focus.window)
         except (OSError, yaml.YAMLError, dbus.DBusException) as error:
             print(f"Could not update the controller profile: {error}")
         return GLib.SOURCE_CONTINUE
@@ -175,6 +188,7 @@ def main(focus_class=Focus, manual_switch=True):
         loop.run()
     finally:
         pin.close()
+        reconnect.close()
         if bus.name_has_owner(SERVICE):
             set_profile("gamepad")
 
