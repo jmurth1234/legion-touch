@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-only
 # Types on the real keyboard in a small compositor made for tests, and checks what arrives in the text field.
-# It extends plasma-keyboard's own test, and needs weston, the legion-touch package installed, and its build folder:
+# It extends plasma-keyboard's own test, and needs weston, qt6-wayland, the legion-touch package installed, and its build folder:
 #   makepkg -si && keyboard/tests/compositor-tests.sh
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)

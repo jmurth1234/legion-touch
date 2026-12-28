@@ -13,7 +13,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install tools
-        run: pacman -Syu --noconfirm git ruff shellcheck weston
+        run: pacman -Syu --noconfirm git ruff shellcheck weston qt6-wayland
       - uses: actions/checkout@v4
       - name: Add a user, as makepkg does not run as root
         run: |

@@ -100,7 +100,7 @@ The controller service reads two logs that Steam keeps on your device. `gameproc
 
 ## Tests
 
-`makepkg` runs the unit tests, and tests the KWin scripts with made-up windows. A second set starts the real keyboard in a small test compositor, taps on it, and checks the text that arrives. It needs `weston`, the installed package and the `src` folder that `makepkg` leaves here, so do not use `makepkg -c` or `BUILDDIR`. It uses a stand-in for the prediction model:
+`makepkg` runs the unit tests, and tests the KWin scripts with made-up windows. A second set starts the real keyboard in a small test compositor, taps on it, and checks the text that arrives. It needs `weston`, `qt6-wayland`, the installed package and the `src` folder that `makepkg` leaves here, so do not use `makepkg -c` or `BUILDDIR`. It uses a stand-in for the prediction model:
 
 ```bash
 keyboard/tests/compositor-tests.sh
