@@ -9,6 +9,7 @@ from focus import Focus
 from gi.repository import GLib, GLibUnix
 import inputplumber
 from pin import Pin
+from reconnect import Reconnect
 from steam_context import SteamContext
 import yaml
 
@@ -23,6 +24,7 @@ class Switcher:
         self.steam = SteamContext()
         self.profiles = inputplumber.Profiles(self.bus)
         self.pin = Pin()
+        self.reconnect = Reconnect(self.bus, self.profiles.plug)
         self.pending = None
         self.mode = None  # that was loaded, or None to load it again
         self.error = None
@@ -62,6 +64,8 @@ class Switcher:
                 self.mode = None  # until all of it has worked
                 self.profiles.load(mode)
                 self.mode = mode
+            if mode == "gamepad":
+                self.reconnect.check(self.focus.window)
             self.error = None
         except (OSError, yaml.YAMLError, dbus.DBusException) as error:
             if str(error) != self.error:  # it is tried again at each check
@@ -82,6 +86,7 @@ class Switcher:
         """The gamepad comes back first, as Steam can take seconds to answer. No step keeps the next from running."""
         try:
             if self.bus.name_has_owner(inputplumber.SERVICE):
+                self.reconnect.close()
                 self.profiles.load("gamepad")
         finally:
             try:

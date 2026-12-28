@@ -22,6 +22,7 @@ import focus
 from focus import appid, classify, GameLog, NO_WINDOW, Window
 import inputplumber
 import pin
+import reconnect
 import steam_context
 import switch
 
@@ -102,6 +103,8 @@ class Windows(TemporaryFolder):
         process = subprocess.Popen(["sleep", "30"], env={**os.environ, **environment})
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
+        while not psutil.Process(process.pid).environ():
+            sleep(0.01)  # until the kernel has filled it in
         return process.pid
 
     def test_desktop(self):
@@ -127,7 +130,7 @@ class Windows(TemporaryFolder):
         process = subprocess.Popen([script])
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
-        while psutil.Process(process.pid).cmdline()[-1] != str(script) or psutil.Process(process.pid).name() == name:
+        while psutil.Process(process.pid).cmdline()[-1:] != [str(script)] or psutil.Process(process.pid).name() == name:
             sleep(0.01)  # until env has started Python
         return process.pid
 
@@ -500,6 +503,100 @@ class LoadProfiles(TemporaryFolder):
 
     def test_leaves_other_controllers_alone(self):
         self.assertEqual(self.load("desktop", device="Some gamepad"), [])
+
+
+class Reconnects(unittest.TestCase):
+    PAD = "/dev/input/event90"
+
+    def setUp(self):
+        self.now = 100
+        self.plugs = []
+        self.used = False
+        self.window = Window(os.getpid(), "steam_app_440", "")
+        patches = {"monotonic": lambda: self.now, "virtual_pads": lambda: {self.PAD}, "in_use": lambda pads: self.used}
+        for name, value in patches.items():
+            patch = mock.patch.object(reconnect, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        glib = mock.patch.object(reconnect, "GLib")
+        self.glib = glib.start()
+        self.addCleanup(glib.stop)
+        output = mock.patch("builtins.print")
+        output.start()
+        self.addCleanup(output.stop)
+        self.reconnect = reconnect.Reconnect(mock.Mock(), self.plugs.append)
+
+    def later(self, seconds=10):
+        self.now += seconds
+        self.reconnect.check(self.window)
+
+    def test_nothing_happens_without_sleep(self):
+        self.later()
+        self.reconnect.sleep(True)
+        self.later()
+        self.assertEqual(self.plugs, [])
+
+    def test_game_that_kept_it(self):
+        self.used = True
+        self.reconnect.sleep(False)
+        self.later()
+        self.used = False
+        self.later()
+        self.assertEqual(self.plugs, [])
+
+    def test_game_that_lost_it(self):
+        self.reconnect.sleep(False)
+        self.later(1)
+        self.assertEqual(self.plugs, [])
+        self.later()
+        self.later()  # nothing more until it is plugged in
+        self.assertEqual(self.plugs, [False])
+        self.reconnect.plug_in()
+        self.used = True
+        self.later()
+        self.used = False
+        self.later()
+        self.assertEqual(self.plugs, [False, True])
+
+    def test_game_that_never_opens_it(self):
+        self.reconnect.sleep(False)
+        for _ in range(5):
+            self.later()
+            if self.reconnect.unplugged:
+                self.reconnect.plug_in()
+        self.assertEqual(self.plugs, [False, True] * reconnect.TRIES)
+
+    def test_only_the_built_in_controller_counts(self):
+        source = "/org/shadowblip/InputPlumber/devices/source/"
+        for name, expected in (("event90", False), ("js1", False), ("input58", False), ("event3", True), ("hidraw1", True)):
+            with self.subTest(name=name):
+                self.reconnect.changed = None
+                self.reconnect.device_added(source + name, {})
+                self.assertEqual(self.reconnect.changed is not None, expected)
+
+    def test_windows_that_are_no_older_game(self):
+        self.reconnect.sleep(False)
+        for window in (None, NO_WINDOW, Window(2 ** 30, "gone", "")):
+            self.window = window
+            self.later()
+        self.window = Window(os.getpid(), "steam_app_440", "")
+        self.reconnect.since = 0  # the game started after waking
+        self.later()
+        self.assertEqual(self.plugs, [])
+
+    def test_tries_again_to_plug_in(self):
+        self.reconnect.plug = mock.Mock(side_effect=[None, dbus.DBusException("busy"), None])
+        self.reconnect.sleep(False)
+        self.later()
+        self.assertIs(self.reconnect.plug_in(), self.glib.SOURCE_CONTINUE)
+        self.assertIs(self.reconnect.plug_in(), self.glib.SOURCE_REMOVE)
+
+    def test_is_plugged_in_at_the_end(self):
+        self.reconnect.sleep(False)
+        self.later()
+        self.reconnect.close()
+        self.reconnect.close()
+        self.assertEqual(self.plugs, [False, True])
 
 
 class Pins(TemporaryFolder):

@@ -46,6 +46,8 @@ It accepts swear words and slurs, but does not suggest them or correct to them. 
 
 ## Controller
 
+If a game loses the gamepad while the device sleeps, the service reconnects it a few seconds after waking. The game can pause for that. This has been tested with small test programs, but not yet with a real game.
+
 On the desktop, the right stick moves the pointer, RT is left click, LT is right click, A is Enter, B is Esc, X is Tab, Y is Meta, LB and RB are Page Up and Page Down, and the D-pad is the arrow keys.
 
 The gamepad is presented as SteamOS does it, which only Steam can read, so games must be started from Steam. Add other games to Steam first. While Steam is not running, the controller stays a mouse. While it is running, other Windows programs count as games too, such as installers and store launchers. So do native apps that call themselves games, except board, card, logic and strategy games. Use it with one Plasma session at a time: after Switch User, the controller can stay in the wrong mode.

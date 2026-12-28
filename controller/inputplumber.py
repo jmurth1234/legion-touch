@@ -101,6 +101,15 @@ class Profiles:
             else:
                 self.load_desktop(device, path, info, objects, mode)
 
+    def plug(self, plugged):
+        """Takes the virtual gamepad away from Steam and the games, or gives it back."""
+        targets = self.gamepad_targets if plugged else [t for t in self.gamepad_targets if t in ("keyboard", "mouse")]
+        root = self.bus.get_object(SERVICE, ROOT, introspect=False)
+        for path, interfaces in root.GetManagedObjects(dbus_interface=OBJECT_MANAGER).items():
+            if interfaces.get(COMPOSITE, {}).get("Name") == DEVICE:
+                device = dbus.Interface(self.bus.get_object(SERVICE, path, introspect=False), COMPOSITE)
+                device.SetTargetDevices(dbus.Array(targets, signature="s"))
+
     def load_gamepad(self, device, info):
         if info.get("ProfileName") in (DESKTOP_NAME, STEAM_DESKTOP_NAME):
             device.SetTargetDevices(self.gamepad_targets)
